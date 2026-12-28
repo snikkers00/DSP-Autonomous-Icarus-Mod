@@ -41,7 +41,7 @@ namespace AutonomousIcarus
             var veinSolver = new Mk1VeinPlacementSolver();
             var anchorAllocator = new OpenGridAnchorAllocator();
             var terrainReform = new PlatformTerrainReformAdapter();
-            var stamper = new PendingStamperAdapter();
+            var stamper = new UnloadedFactoryBlueprintStamper();
 
             var options = new RemoteOrderServiceOptions
             {
@@ -74,6 +74,7 @@ namespace AutonomousIcarus
             _harmony = new Harmony(PluginGuid);
             _harmony.PatchAll(typeof(GameLifecyclePatches));
             _harmony.PatchAll(typeof(ImguiInputBlockPatch));
+            _harmony.PatchAll(typeof(HeadlessStampGuardPatch));
 
             LogDspBuildCompatibility();
             Logger.LogInfo($"{PluginName} v{PluginVersion} initialized (DSPModSave Postload enabled).");

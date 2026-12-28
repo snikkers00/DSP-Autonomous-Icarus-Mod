@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using AutonomousIcarus.Core.Interfaces;
 using AutonomousIcarus.Core.Models;
+using AutonomousIcarus.Core.Serialization;
 using AutonomousIcarus.Core.Services;
 using Xunit;
 
@@ -420,6 +422,156 @@ namespace AutonomousIcarus.Tests
             Assert.Equal(1, stamp.RollbackCalls);
             Assert.Equal(5, mats.HubStock[2203]);
             Assert.Equal(4, mats.HubStock[2302]);
+        }
+
+        [Fact]
+        public void MidTransit_SaveReloadRoundTrip_PreservesCountdownAndCompletesOnArrival()
+        {
+            var (svc1, clock1, mats1, _, stamp1) = CreateHarness(transitTicks: 1800, chunkCap: 64);
+            stamp1.RequiredFoundations = 0;
+            stamp1.CostSand = 0;
+            stamp1.GetSand = 0;
+            mats1.HubStock[2203] = 5;
+            mats1.HubStock[2302] = 4;
+
+            var enq = svc1.EnqueueOrder(new EnqueueOrderRequest
+            {
+                SourceHubPlanetId = 101,
+                TargetPlanetId = 102,
+                TemplateRelativePath = "smelter.txt"
+            });
+
+            svc1.Tick(1000); // Dispatch -> arrival 2800
+            Assert.Equal(OrderStatus.InTransit, enq.Order.Status);
+            Assert.Equal(2800, enq.Order.ArrivalTick);
+
+            // Simulate pause (repeated ticks at 1500 do NOT advance arrival)
+            svc1.Tick(1500);
+            svc1.Tick(1500);
+            Assert.Equal(OrderStatus.InTransit, enq.Order.Status);
+
+            // Serialize mid-transit via SavePayloadSerializer (simulating DSPModSave Export -> Import)
+            byte[] blob;
+            using (var ms = new MemoryStream())
+            using (var bw = new BinaryWriter(ms))
+            {
+                SavePayloadSerializer.Write(bw, svc1.ExportState());
+                bw.Flush();
+                blob = ms.ToArray();
+            }
+
+            // Load into a brand-new RemoteOrderService instance (simulating quit + reload / Save As)
+            var (svc2, _, _, _, stamp2) = CreateHarness(transitTicks: 1800, chunkCap: 64);
+            stamp2.RequiredFoundations = 0;
+            stamp2.CostSand = 0;
+            stamp2.GetSand = 0;
+
+            using (var ms = new MemoryStream(blob))
+            using (var br = new BinaryReader(ms))
+            {
+                svc2.ImportState(SavePayloadSerializer.Read(br));
+            }
+
+            Assert.Equal(101, svc2.SelectedSourceHubPlanetId);
+            Assert.Single(svc2.Orders);
+            Assert.Single(svc2.ActiveFootprints);
+            Assert.Equal(OrderStatus.InTransit, svc2.Orders[0].Status);
+            Assert.Equal(2800, svc2.Orders[0].ArrivalTick);
+
+            // Tick before arrival stays InTransit
+            svc2.Tick(2799);
+            Assert.Equal(OrderStatus.InTransit, svc2.Orders[0].Status);
+
+            // Arrive at 2800 -> BeginStamp, next tick completes all 40 buildings
+            svc2.Tick(2800);
+            Assert.Equal(OrderStatus.Stamping, svc2.Orders[0].Status);
+            svc2.Tick(2801);
+            Assert.Equal(OrderStatus.Completed, svc2.Orders[0].Status);
+            Assert.Empty(svc2.ActiveFootprints);
+        }
+
+        [Fact]
+        public void IntoOtherSave_ResetState_ClearsAllOrdersFootprintsAndEscrow()
+        {
+            var (svc, clock, mats, _, stamp) = CreateHarness(transitTicks: 100);
+            stamp.RequiredFoundations = 0;
+            stamp.CostSand = 0;
+            stamp.GetSand = 0;
+            mats.HubStock[2203] = 5;
+            mats.HubStock[2302] = 4;
+            mats.HubRefundCapacityPerItem = 0;
+
+            var enq = svc.EnqueueOrder(new EnqueueOrderRequest
+            {
+                SourceHubPlanetId = 101,
+                TargetPlanetId = 102,
+                TemplateRelativePath = "smelter.txt"
+            });
+            svc.Tick(clock.CurrentGameTick);
+            svc.CancelOrder(enq.Order.OrderId);
+            Assert.NotEmpty(svc.EscrowBuffer);
+
+            svc.ResetState();
+            Assert.Equal(0, svc.SelectedSourceHubPlanetId);
+            Assert.Empty(svc.Orders);
+            Assert.Empty(svc.EscrowBuffer);
+            Assert.Empty(svc.ActiveFootprints);
+        }
+
+        [Fact]
+        public void CancelOrder_WhileActivelyStamping_RollsBackAndRefundsToHub()
+        {
+            var (svc, _, mats, _, stamp) = CreateHarness(transitTicks: 10, chunkCap: 16);
+            stamp.RequiredFoundations = 0;
+            stamp.CostSand = 0;
+            stamp.GetSand = 0;
+            mats.HubStock[2203] = 5;
+            mats.HubStock[2302] = 4;
+
+            var enq = svc.EnqueueOrder(new EnqueueOrderRequest
+            {
+                SourceHubPlanetId = 101,
+                TargetPlanetId = 102,
+                TemplateRelativePath = "smelter.txt"
+            });
+
+            svc.Tick(1000);
+            svc.Tick(1010); // Stamping
+            svc.Tick(1011); // 16/40 stamped
+            Assert.Equal(OrderStatus.Stamping, enq.Order.Status);
+
+            var cancel = svc.CancelOrder(enq.Order.OrderId);
+            Assert.True(cancel.Succeeded);
+            Assert.Equal(OrderStatus.Cancelled, enq.Order.Status);
+            Assert.Equal(1, stamp.RollbackCalls);
+            Assert.Equal(5, mats.HubStock[2203]);
+            Assert.Equal(4, mats.HubStock[2302]);
+            Assert.Empty(svc.ActiveFootprints);
+        }
+
+        [Fact]
+        public void ImportState_LegacyStampingOrder_RecoversCleanlyToInTransit()
+        {
+            var (svc, _, _, _, _) = CreateHarness();
+            var payload = new SavePayload
+            {
+                SelectedSourceHubPlanetId = 101,
+                Orders = new List<RemoteBuildOrder>
+                {
+                    new RemoteBuildOrder
+                    {
+                        OrderId = Guid.NewGuid(),
+                        Status = OrderStatus.Stamping,
+                        ArrivalTick = 5000,
+                        SourceHubPlanetId = 101,
+                        TargetPlanetId = 102
+                    }
+                }
+            };
+
+            svc.ImportState(payload);
+            Assert.Single(svc.Orders);
+            Assert.Equal(OrderStatus.InTransit, svc.Orders[0].Status);
         }
     }
 }
