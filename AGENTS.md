@@ -8,9 +8,16 @@ These rules govern all AI-assisted implementation work for **DSP Autonomous Icar
 - **Escalation rule:** If you discover a game-engine limitation that affects a planned feature or UX decision, **STOP** and report the constraint clearly in plain language so it can be tracked and decided externally in the Master Design Doc.
 
 ## 2. Target Environment & Toolchain
-- **Game:** *Dyson Sphere Program* `0.10.35.x` (verify the exact installed build version on disk before patching).
+- **Game:** *Dyson Sphere Program* `0.10.35.x` (verify exact installed build version on disk before patching).
 - **Mod Loader:** BepInEx `5.4.17` (Thunderstore `xiaoye97-BepInEx` ecosystem) + HarmonyX.
-- **Target Framework:** `.NET Framework 4.7.2` (`net472`) class library compiled against publicized DSP game DLLs (verify the exact local NuGet / DLL reference setup during `/plan`).
+- **Target Framework:** `.NET Framework 4.7.2` (`net472`) class library compiled against publicized DSP game DLLs (exact package versions verified during `/plan`).
+- **NuGet feeds:** Configure `NuGet.Config` with both `nuget.org` and `https://nuget.bepinex.dev/v3/index.json`.
+- **Game libs:** Use `DysonSphereProgram.GameLibs` from `nuget.bepinex.dev` (e.g., `0.10.35.29659-r.0` or whichever `0.10.35.x` build matches the local Steam install — confirm the exact Steam build before coding). Note that `GameLibs` is stripped/publicized (signatures intact, method bodies stripped); if a milestone requires inspecting vanilla method *bodies* (e.g., `PlanetFactory` or `PlatformSystem` internals), ask the user to paste the decompiled snippet locally rather than guessing behavior or uploading full DLLs.
+- **Exact package IDs & pins:**
+  - `BepInEx.Core` pinned to `5.4.17` (do **NOT** pull BepInEx `6.x` prereleases).
+  - `DysonSphereProgram.Modding.DSPModSave` (`1.2.x` NuGet package; Thunderstore runtime dependency remains `CommonAPI-DSPModSave` `1.2.2`).
+  - `Microsoft.NETFramework.ReferenceAssemblies` (`1.0.3`, `PrivateAssets="all"`) so `net472` builds cleanly on Linux without a Windows targeting pack.
+- **Optional Windows deploy hook (Option 3 hybrid):** Keep any copy-to-`BepInEx\plugins\` MSBuild step strictly conditional on an environment variable / property (e.g., `$(DspGameDir)`) so Linux VM builds skip deployment cleanly.
 - **Game-internal isolation:** Wrap direct DSP/Unity calls behind a thin adapter layer to reduce breakage across `0.10.35.x` patches.
 
 ## 3. Safety & Save-File Rules
