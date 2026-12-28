@@ -257,7 +257,7 @@ namespace AutonomousIcarus.Core.Services
                 ClaimedCount = transferred,
                 RemainingCount = Math.Max(0, remaining),
                 Message = transferred > 0
-                    ? $"Claimed {transferred}x item {itemId}."
+                    ? $"Claimed {transferred}x {_clock.GetItemDisplayName(itemId)}."
                     : "Destination is full or has no matching ILS slot."
             };
         }
@@ -609,8 +609,8 @@ namespace AutonomousIcarus.Core.Services
                 }
             }
 
-            // Refund positive net Soil Pile spend if terrain wasn't modified yet (best-effort; never negative).
-            if (order.DeductedNetSandDelta > 0 && order.Status != OrderStatus.Completed)
+            // Reverse net Soil Pile delta if terrain was not permanently completed (best-effort; never goes negative).
+            if (order.DeductedNetSandDelta != 0 && order.Status != OrderStatus.Completed)
             {
                 _clock.TryAdjustPlayerSandCount(-order.DeductedNetSandDelta, out _);
                 order.DeductedNetSandDelta = 0;
@@ -664,7 +664,7 @@ namespace AutonomousIcarus.Core.Services
             return map.OrderBy(kv => kv.Key).Select(kv => new MaterialRequirement(kv.Key, kv.Value)).ToList();
         }
 
-        private static bool HasAllRequirements(IReadOnlyDictionary<int, int> available, List<MaterialRequirement> required, out string missingSummary)
+        private bool HasAllRequirements(IReadOnlyDictionary<int, int> available, List<MaterialRequirement> required, out string missingSummary)
         {
             var missing = new List<string>();
             for (int i = 0; i < required.Count; i++)
@@ -673,7 +673,7 @@ namespace AutonomousIcarus.Core.Services
                 int have = available != null && available.TryGetValue(req.ItemId, out int c) ? c : 0;
                 if (have < req.Count)
                 {
-                    missing.Add($"#{req.ItemId} ({have}/{req.Count})");
+                    missing.Add($"{_clock.GetItemDisplayName(req.ItemId)} ({have}/{req.Count})");
                 }
             }
 

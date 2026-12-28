@@ -116,16 +116,26 @@ namespace AutonomousIcarus.UI
                 return;
             }
 
-            Rect clamped = ClampToScreen(_state.WindowRect);
-            _state.WindowRect = GUI.Window(WindowId, clamped, DrawWindowContents, "Autonomous Icarus — Phase 1 Remote Ops");
-
             Vector2 mouseGuiPos = new Vector2(Input.mousePosition.x, Screen.height - Input.mousePosition.y);
+            Rect titleBarRect = new Rect(_state.WindowRect.x, _state.WindowRect.y, _state.WindowRect.width, 24f);
+            if (!Input.GetMouseButton(0))
+            {
+                ImguiInputBlockPatch.IsDraggingWindow = false;
+            }
+            else if (Event.current != null && Event.current.type == EventType.MouseDown && Event.current.button == 0 && titleBarRect.Contains(mouseGuiPos))
+            {
+                ImguiInputBlockPatch.IsDraggingWindow = true;
+            }
+
+            Rect clamped = ClampToScreen(_state.WindowRect);
+            _state.WindowRect = ClampToScreen(GUI.Window(WindowId, clamped, DrawWindowContents, "Autonomous Icarus — Phase 1 Remote Ops"));
+
             bool pointerInside = _state.WindowRect.Contains(mouseGuiPos);
             ImguiInputBlockPatch.IsPointerOverWindow = pointerInside;
             ImguiInputBlockPatch.IsTextInputFocused = string.Equals(GUI.GetNameOfFocusedControl(), FilterControlName, StringComparison.Ordinal);
 
-            // Prevent mouse clicks and wheel scrolls over the IMGUI window from falling through to DSP world / UI.
-            if (pointerInside && Event.current != null)
+            // Prevent mouse clicks, drags, and wheel scrolls over the IMGUI window from falling through to DSP world / camera.
+            if ((pointerInside || ImguiInputBlockPatch.IsDraggingWindow) && Event.current != null)
             {
                 EventType evType = Event.current.type;
                 if (evType == EventType.MouseDown || evType == EventType.MouseUp || evType == EventType.ScrollWheel)

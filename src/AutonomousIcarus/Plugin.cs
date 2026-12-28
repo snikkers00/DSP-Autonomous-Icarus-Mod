@@ -41,7 +41,8 @@ namespace AutonomousIcarus
             var veinSolver = new Mk1VeinPlacementSolver();
             var anchorAllocator = new OpenGridAnchorAllocator();
             var terrainReform = new PlatformTerrainReformAdapter();
-            var stamper = new UnloadedFactoryBlueprintStamper();
+            var stamper = new UnloadedFactoryBlueprintStamper(msg => Logger.LogInfo(msg));
+            blueprints.ScanTemplates();
 
             var options = new RemoteOrderServiceOptions
             {

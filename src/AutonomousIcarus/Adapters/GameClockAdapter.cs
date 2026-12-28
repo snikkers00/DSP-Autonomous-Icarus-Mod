@@ -35,13 +35,14 @@ namespace AutonomousIcarus.Adapters
 
         public string GetItemDisplayName(int itemId)
         {
-            if (LDB.items == null)
+            ItemProto proto = LDB.items?.Select(itemId);
+            if (proto != null && !string.IsNullOrEmpty(proto.name))
             {
-                return $"Item #{itemId}";
+                return proto.name;
             }
 
-            string name = LDB.ItemName(itemId);
-            return string.IsNullOrEmpty(name) ? $"Item #{itemId}" : name;
+            string name = LDB.items != null ? LDB.ItemName(itemId) : null;
+            return string.IsNullOrEmpty(name) ? $"ID: {itemId}" : name;
         }
     }
 }

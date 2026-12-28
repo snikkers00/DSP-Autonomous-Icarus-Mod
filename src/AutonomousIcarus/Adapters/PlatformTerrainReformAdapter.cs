@@ -51,6 +51,7 @@ namespace AutonomousIcarus.Adapters
                 CollectFootprintReformTargets(
                     planet,
                     factory,
+                    rawData,
                     footprint,
                     snapshot,
                     out Vector3 center,
@@ -129,6 +130,7 @@ namespace AutonomousIcarus.Adapters
                 CollectFootprintReformTargets(
                     planet,
                     factory,
+                    rawData,
                     footprint,
                     snapshot,
                     out Vector3 center,
@@ -167,9 +169,10 @@ namespace AutonomousIcarus.Adapters
                     }
                 }
 
-                // 2. Apply terrain heightfield flattening matching DSP 0.10.35.29659 FlattenTerrainReform math.
+                // 2. Apply terrain heightfield flattening matching DSP 0.10.35.29659 FlattenTerrainReform math
+                // relative to the anchor's actual local ground elevation (prevents deep trenches on highland/snowy planets).
                 ushort[] heightData = rawData.heightData;
-                short baseHeight = (short)(planet.realRadius * 100f + 20f);
+                short baseHeight = (short)Mathf.RoundToInt(center.magnitude * 100f);
                 bool levelized = planet.levelized;
                 int targetPlane = Mathf.RoundToInt((center.magnitude - 0.2f - planet.realRadius) / 1.3333333f);
                 int minLevelizedHeight = targetPlane * 133 + baseHeight - 60;
@@ -234,9 +237,23 @@ namespace AutonomousIcarus.Adapters
             }
         }
 
+        public static float GetLocalBaseElevation(PlanetData planet, PlanetRawData rawData, Vector3 anchorDir)
+        {
+            float seaLevel = planet.realRadius + 0.2f;
+            if (rawData == null)
+            {
+                return seaLevel;
+            }
+
+            Vector3 dir = anchorDir.sqrMagnitude > 1e-6f ? anchorDir.normalized : Vector3.right;
+            float localHeight = rawData.QueryHeight(dir * planet.realRadius);
+            return Mathf.Max(seaLevel, localHeight);
+        }
+
         private static void CollectFootprintReformTargets(
             PlanetData planet,
             PlanetFactory factory,
+            PlanetRawData rawData,
             ReservedFootprint footprint,
             TemplateSnapshot snapshot,
             out Vector3 center,
@@ -247,16 +264,10 @@ namespace AutonomousIcarus.Adapters
             samplePoints = new List<Vector3>();
             unreformedTileIndices = new List<int>();
 
-            float surfaceRadius = planet.realRadius + 0.2f;
-            center = new Vector3(footprint.AnchorX, footprint.AnchorY, footprint.AnchorZ);
-            if (center.sqrMagnitude < 1f)
-            {
-                center = Vector3.right * surfaceRadius;
-            }
-            else
-            {
-                center = center.normalized * surfaceRadius;
-            }
+            Vector3 rawAnchor = new Vector3(footprint.AnchorX, footprint.AnchorY, footprint.AnchorZ);
+            Vector3 anchorDir = rawAnchor.sqrMagnitude > 1f ? rawAnchor.normalized : Vector3.right;
+            float surfaceRadius = GetLocalBaseElevation(planet, rawData, anchorDir);
+            center = anchorDir * surfaceRadius;
 
             int widthGrids = Math.Max(4, snapshot?.AreaWidth ?? 8);
             int heightGrids = Math.Max(4, snapshot?.AreaHeight ?? 8);
@@ -325,11 +336,12 @@ namespace AutonomousIcarus.Adapters
 
             Quaternion q = Maths.SphericalRotation(center, 22.5f);
             float realRadius = planet.realRadius;
-            int targetHeightInt = Mathf.RoundToInt((realRadius + 0.2f) * 100f);
+            float targetElevation = center.magnitude;
+            int targetHeightInt = Mathf.RoundToInt(targetElevation * 100f);
             Vector3[] vertices = data.vertices;
             ushort[] heightData = data.heightData;
 
-            float centerDelta = ((float)(int)heightData[data.QueryIndex(center)] - planet.realRadius * 100f + 20f) * 0.01f * 2f;
+            float centerDelta = ((float)(int)heightData[data.QueryIndex(center)] - targetElevation * 100f) * 0.01f * 2f;
             float fade0 = DefaultFade0 + Mathf.Min(9f, Mathf.Abs(centerDelta));
             float outerRadius = radius + fade0;
             float outerRadiusSqr = outerRadius * outerRadius;

@@ -14,18 +14,27 @@ namespace AutonomousIcarus.Adapters
     ///
     /// Strategy (confirmed against local ILSpy snippets):
     /// - Never calls BuildFinally directly (touches player.controller.actionBuild on localPlanet).
-    /// - Allocates data-only PrebuildData entries (AddPrebuildData) + wires full connection graph (WriteObjectConn).
-    /// - Converts prebuilds to live entities in dependency-ordered chunks per frame via AddEntityDataWithComponents
-    ///   (which natively remaps connections, initializes Power/Cargo/Miner/Station/Inserter components, restores
-    ///   all BuildingParameters, and guards display/GPU creation behind planet.factoryLoaded).
+    /// - Places buildings at the anchor's actual local ground elevation (via PlatformTerrainReformAdapter.GetLocalBaseElevation)
+    ///   so highland/snowy planets never get deep trenches carved below surrounding snow.
+    /// - Allocates data-only PrebuildData entries (AddPrebuildData) + wires full connection graph (WriteObjectConn)
+    ///   using both BuildPreview links and BlueprintBuilding.outputObj/inputObj fallbacks.
+    /// - Converts prebuilds to live entities in dependency-ordered chunks per frame via AddEntityDataWithComponents.
     /// - Suppresses EntityAutoReplenishIfNeeded via IsStampingHeadless (Phase 1 Rule #7).
     /// </summary>
     public sealed class UnloadedFactoryBlueprintStamper : IBlueprintStamper
     {
         public static bool IsStampingHeadless { get; private set; }
 
+        private readonly Action<string> _logInfo;
+
+        public UnloadedFactoryBlueprintStamper(Action<string> logInfo = null)
+        {
+            _logInfo = logInfo ?? (_ => { });
+        }
+
         private sealed class StampingContext
         {
+            public Guid OrderId;
             public PlanetData Planet;
             public PlanetFactory Factory;
             public BlueprintData Blueprint;
@@ -33,6 +42,12 @@ namespace AutonomousIcarus.Adapters
             public List<int> OrderedPrebuildIds = new List<int>();
             public int NextIndex;
             public List<int> StampedEntityIds = new List<int>();
+            public int ConnectionsWired;
+            public float AnchorLatDeg;
+            public float AnchorLngDeg;
+            public float BaseElevation;
+            public float VeinOffsetMeters;
+            public long SoilDelta;
             public bool Disposed;
         }
 
@@ -72,11 +87,14 @@ namespace AutonomousIcarus.Adapters
 
             var ctx = new StampingContext
             {
+                OrderId = order.OrderId,
                 Planet = planet,
                 Factory = factory,
-                Blueprint = bp
+                Blueprint = bp,
+                SoilDelta = order.DeductedNetSandDelta
             };
 
+            PlanetData tempCopy = null;
             try
             {
                 // RefreshBuildPreview dereferences planet.aux.activeGrid; ensure a pure-data PlanetAuxData exists while unloaded.
@@ -86,7 +104,19 @@ namespace AutonomousIcarus.Adapters
                     ctx.CreatedTempAux = true;
                 }
 
-                BuildPreview[] previews = ProjectBlueprintPreviews(order, planet, bp);
+                // Resolve anchor's actual local ground elevation so buildings match flattened snow/terrain elevation.
+                ReservedFootprint fp = order.ReservedFootprint;
+                Vector3 rawAnchor = new Vector3(fp.AnchorX, fp.AnchorY, fp.AnchorZ);
+                Vector3 anchorDir = rawAnchor.sqrMagnitude > 1f ? rawAnchor.normalized : Vector3.right;
+                PlanetRawData rawData = UnloadedPlanetHelper.CheckoutRawData(planet, out tempCopy);
+                float baseElevation = PlatformTerrainReformAdapter.GetLocalBaseElevation(planet, rawData, anchorDir);
+
+                ctx.BaseElevation = baseElevation;
+                ctx.AnchorLatDeg = BlueprintUtils.GetLatitudeRad(anchorDir) * Mathf.Rad2Deg;
+                ctx.AnchorLngDeg = BlueprintUtils.GetLongitudeRad(anchorDir) * Mathf.Rad2Deg;
+                ctx.VeinOffsetMeters = ComputeVeinOffsetMeters(factory, fp, anchorDir * baseElevation);
+
+                BuildPreview[] previews = ProjectBlueprintPreviews(order, planet, bp, anchorDir, baseElevation);
                 CreateAndWirePrebuilds(order, planet, factory, bp, previews, ctx);
 
                 return new StampSession
@@ -103,6 +133,10 @@ namespace AutonomousIcarus.Adapters
             {
                 CleanupContext(ctx, rollbackEntities: true);
                 throw;
+            }
+            finally
+            {
+                UnloadedPlanetHelper.CommitAndReleaseRawData(planet, tempCopy, commitModData: false);
             }
         }
 
@@ -170,6 +204,10 @@ namespace AutonomousIcarus.Adapters
                 if (completed)
                 {
                     session.IsComplete = true;
+                    _logInfo(
+                        $"[Stamp Complete] order={ctx.OrderId.ToString().Substring(0, 8)} planet={ctx.Planet.displayName} " +
+                        $"anchor=({ctx.AnchorLatDeg:F2}°, {ctx.AnchorLngDeg:F2}°) elev={ctx.BaseElevation:F2}m (R={ctx.Planet.realRadius:F1}m) " +
+                        $"veinOffset={ctx.VeinOffsetMeters:F2}m buildings={ctx.StampedEntityIds.Count} conns={ctx.ConnectionsWired} soilDelta={ctx.SoilDelta}");
                     CleanupContext(ctx, rollbackEntities: false);
                 }
 
@@ -204,7 +242,12 @@ namespace AutonomousIcarus.Adapters
             }
         }
 
-        private static BuildPreview[] ProjectBlueprintPreviews(RemoteBuildOrder order, PlanetData planet, BlueprintData bp)
+        private static BuildPreview[] ProjectBlueprintPreviews(
+            RemoteBuildOrder order,
+            PlanetData planet,
+            BlueprintData bp,
+            Vector3 anchorDir,
+            float baseElevation)
         {
             int count = bp.buildings.Length;
             BuildPreview[] previews = new BuildPreview[count];
@@ -216,17 +259,13 @@ namespace AutonomousIcarus.Adapters
             BlueprintUtils.InitBuildPreviewByBPData(bp, ref previews, 1);
 
             ReservedFootprint fp = order.ReservedFootprint;
-            float surfaceRadius = planet.realRadius + 0.2f;
-            Vector3 anchorPos = new Vector3(fp.AnchorX, fp.AnchorY, fp.AnchorZ);
-            anchorPos = anchorPos.sqrMagnitude > 1f
-                ? anchorPos.normalized * surfaceRadius
-                : Vector3.right * surfaceRadius;
-
+            Vector3 anchorPos = anchorDir * baseElevation;
             int segment = Math.Max(4, planet.segment);
+            float elevationShift = baseElevation - (planet.realRadius + 0.2f);
 
             if (order.Kind == OrderKind.Mk1Mining)
             {
-                ProjectMk1MiningRigidFrame(bp, previews, planet, anchorPos, fp.AnchorYawDeg, segment);
+                ProjectMk1MiningRigidFrame(bp, previews, planet, anchorPos, fp.AnchorYawDeg, segment, baseElevation);
             }
             else
             {
@@ -251,14 +290,33 @@ namespace AutonomousIcarus.Adapters
                     snappedYaw,
                     autoBuryBase: false,
                     segment);
+
+                // Shift projected building elevations from sea level (realRadius + 0.2f) to actual local ground elevation.
+                if (Mathf.Abs(elevationShift) > 0.001f)
+                {
+                    for (int i = 0; i < count; i++)
+                    {
+                        BuildPreview pv = previews[i];
+                        if (pv == null || pv.desc == null) continue;
+                        if (pv.lpos.sqrMagnitude > 1f)
+                        {
+                            pv.lpos = pv.lpos.normalized * (pv.lpos.magnitude + elevationShift);
+                        }
+                        if (pv.lpos2.sqrMagnitude > 1f)
+                        {
+                            pv.lpos2 = pv.lpos2.normalized * (pv.lpos2.magnitude + elevationShift);
+                        }
+                    }
+                }
             }
 
             return previews;
         }
 
         /// <summary>
-        /// Projects a Mk.I mining blueprint rigidly around the primary Mining Machine (Mk.I) so it lands
-        /// on the exact free-angle Pose solved by Mk1VeinPlacementSolver while keeping attached belts/power aligned.
+        /// Projects a Mk.I mining blueprint in ONE coherent shared frame anchored at the primary Mining Machine (Mk.I),
+        /// accumulating BlueprintArea offsets when a blueprint spans multiple tropic areas and placing every building
+        /// at the anchor's actual local ground elevation (baseElevation + localOffset_z * 1.3333333f).
         /// </summary>
         private static void ProjectMk1MiningRigidFrame(
             BlueprintData bp,
@@ -266,8 +324,11 @@ namespace AutonomousIcarus.Adapters
             PlanetData planet,
             Vector3 anchorPos,
             float targetMinerYawDeg,
-            int segment)
+            int segment,
+            float baseElevation)
         {
+            Vector2[] areaOrigins = ComputeAreaOriginsInGridUnits(bp);
+
             float refX = 0f;
             float refY = 0f;
             float refYaw = 0f;
@@ -276,8 +337,9 @@ namespace AutonomousIcarus.Adapters
                 BlueprintBuilding b = bp.buildings[i];
                 if (b != null && b.index >= 0 && b.itemId == ItemProto.kVeinMinerId)
                 {
-                    refX = b.localOffset_x;
-                    refY = b.localOffset_y;
+                    Vector2 ao = GetAreaOrigin(areaOrigins, b.areaIndex);
+                    refX = ao.x + b.localOffset_x;
+                    refY = ao.y + b.localOffset_y;
                     refYaw = b.yaw;
                     break;
                 }
@@ -298,16 +360,18 @@ namespace AutonomousIcarus.Adapters
                     continue;
                 }
 
-                float dx1 = (b.localOffset_x - refX) * gridMeters;
-                float dy1 = (b.localOffset_y - refY) * gridMeters;
+                Vector2 ao = GetAreaOrigin(areaOrigins, b.areaIndex);
+
+                float dx1 = (ao.x + b.localOffset_x - refX) * gridMeters;
+                float dy1 = (ao.y + b.localOffset_y - refY) * gridMeters;
                 Vector3 dir1 = (anchorPos + right * dx1 + forward * dy1).normalized;
 
-                float dx2 = (b.localOffset_x2 - refX) * gridMeters;
-                float dy2 = (b.localOffset_y2 - refY) * gridMeters;
+                float dx2 = (ao.x + b.localOffset_x2 - refX) * gridMeters;
+                float dy2 = (ao.y + b.localOffset_y2 - refY) * gridMeters;
                 Vector3 dir2 = (anchorPos + right * dx2 + forward * dy2).normalized;
 
-                preview.lpos = dir1 * (b.localOffset_z * 1.3333333f + 0.2f + planet.realRadius);
-                preview.lpos2 = dir2 * (b.localOffset_z2 * 1.3333333f + 0.2f + planet.realRadius);
+                preview.lpos = dir1 * (baseElevation + b.localOffset_z * 1.3333333f);
+                preview.lpos2 = dir2 * (baseElevation + b.localOffset_z2 * 1.3333333f);
 
                 if (preview.desc.isInserter)
                 {
@@ -325,6 +389,52 @@ namespace AutonomousIcarus.Adapters
             }
         }
 
+        private static Vector2[] ComputeAreaOriginsInGridUnits(BlueprintData bp)
+        {
+            int len = bp.areas != null ? bp.areas.Length : 0;
+            if (len == 0)
+            {
+                return Array.Empty<Vector2>();
+            }
+
+            var origins = new Vector2[len];
+            var resolved = new bool[len];
+            int primary = Mathf.Clamp(bp.primaryAreaIdx, 0, len - 1);
+            origins[primary] = Vector2.zero;
+            resolved[primary] = true;
+
+            // Iteratively resolve child areas relative to their parent area in grid units.
+            for (int pass = 0; pass < len; pass++)
+            {
+                bool changed = false;
+                for (int i = 0; i < len; i++)
+                {
+                    if (resolved[i] || bp.areas[i] == null) continue;
+                    BlueprintArea area = bp.areas[i];
+                    if (area.parentIndex >= 0 && area.parentIndex < len && resolved[area.parentIndex])
+                    {
+                        origins[i] = origins[area.parentIndex] + new Vector2(
+                            area.tropicAnchor - area.anchorLocalOffsetX,
+                            area.anchorLocalOffsetY);
+                        resolved[i] = true;
+                        changed = true;
+                    }
+                }
+                if (!changed) break;
+            }
+
+            return origins;
+        }
+
+        private static Vector2 GetAreaOrigin(Vector2[] areaOrigins, int areaIndex)
+        {
+            if (areaOrigins != null && areaIndex >= 0 && areaIndex < areaOrigins.Length)
+            {
+                return areaOrigins[areaIndex];
+            }
+            return Vector2.zero;
+        }
+
         private static void CreateAndWirePrebuilds(
             RemoteBuildOrder order,
             PlanetData planet,
@@ -336,6 +446,8 @@ namespace AutonomousIcarus.Adapters
             int count = bp.buildings.Length;
             int[] prebuildIds = new int[count];
             var previewToIndex = new Dictionary<BuildPreview, int>(count);
+            var bpBuildingToIndex = new Dictionary<BlueprintBuilding, int>(count);
+            var bpIndexToArrayIdx = new Dictionary<int, int>(count);
 
             var primaryBuildings = new List<int>();
             var belts = new List<int>();
@@ -351,6 +463,8 @@ namespace AutonomousIcarus.Adapters
                 }
 
                 previewToIndex[preview] = i;
+                bpBuildingToIndex[b] = i;
+                bpIndexToArrayIdx[b.index] = i;
 
                 var pb = new PrebuildData
                 {
@@ -395,27 +509,45 @@ namespace AutonomousIcarus.Adapters
             }
 
             // Wire full object connection graph between negative prebuild IDs BEFORE converting any prebuild to an entity.
+            // Checks BuildPreview links first, falling back to BlueprintBuilding.outputObj/inputObj and temp*ObjIdx.
+            var wiredEdges = new HashSet<long>();
             for (int i = 0; i < count; i++)
             {
                 int pbId = prebuildIds[i];
                 if (pbId <= 0) continue;
 
+                BlueprintBuilding b = bp.buildings[i];
                 BuildPreview preview = previews[i];
-                if (preview.output != null && previewToIndex.TryGetValue(preview.output, out int outIdx))
+
+                if (TryResolveTargetIndex(preview.output, b.outputObj, b.tempOutputObjIdx, previewToIndex, bpBuildingToIndex, bpIndexToArrayIdx, out int outIdx))
                 {
                     int outPbId = prebuildIds[outIdx];
                     if (outPbId > 0)
                     {
-                        factory.WriteObjectConn(-pbId, preview.outputFromSlot, isOutput: true, -outPbId, preview.outputToSlot);
+                        int fromSlot = preview.output != null ? preview.outputFromSlot : b.outputFromSlot;
+                        int toSlot = preview.output != null ? preview.outputToSlot : b.outputToSlot;
+                        long edgeKey = ((long)pbId << 32) | (uint)outPbId;
+                        if (wiredEdges.Add(edgeKey))
+                        {
+                            factory.WriteObjectConn(-pbId, fromSlot, isOutput: true, -outPbId, toSlot);
+                            ctx.ConnectionsWired++;
+                        }
                     }
                 }
 
-                if (preview.input != null && previewToIndex.TryGetValue(preview.input, out int inIdx))
+                if (TryResolveTargetIndex(preview.input, b.inputObj, b.tempInputObjIdx, previewToIndex, bpBuildingToIndex, bpIndexToArrayIdx, out int inIdx))
                 {
                     int inPbId = prebuildIds[inIdx];
                     if (inPbId > 0)
                     {
-                        factory.WriteObjectConn(-pbId, preview.inputToSlot, isOutput: false, -inPbId, preview.inputFromSlot);
+                        int toSlot = preview.input != null ? preview.inputToSlot : b.inputToSlot;
+                        int fromSlot = preview.input != null ? preview.inputFromSlot : b.inputFromSlot;
+                        long edgeKey = ((long)inPbId << 32) | (uint)pbId;
+                        if (wiredEdges.Add(edgeKey))
+                        {
+                            factory.WriteObjectConn(-pbId, toSlot, isOutput: false, -inPbId, fromSlot);
+                            ctx.ConnectionsWired++;
+                        }
                     }
                 }
             }
@@ -423,6 +555,34 @@ namespace AutonomousIcarus.Adapters
             ctx.OrderedPrebuildIds.AddRange(primaryBuildings);
             ctx.OrderedPrebuildIds.AddRange(belts);
             ctx.OrderedPrebuildIds.AddRange(inserters);
+        }
+
+        private static bool TryResolveTargetIndex(
+            BuildPreview previewTarget,
+            BlueprintBuilding bpTarget,
+            int tempTargetObjIdx,
+            Dictionary<BuildPreview, int> previewToIndex,
+            Dictionary<BlueprintBuilding, int> bpBuildingToIndex,
+            Dictionary<int, int> bpIndexToArrayIdx,
+            out int targetIdx)
+        {
+            if (previewTarget != null && previewToIndex.TryGetValue(previewTarget, out targetIdx))
+            {
+                return true;
+            }
+
+            if (bpTarget != null && bpBuildingToIndex.TryGetValue(bpTarget, out targetIdx))
+            {
+                return true;
+            }
+
+            if (tempTargetObjIdx >= 0 && bpIndexToArrayIdx.TryGetValue(tempTargetObjIdx, out targetIdx))
+            {
+                return true;
+            }
+
+            targetIdx = -1;
+            return false;
         }
 
         private static void PopulatePrebuildParameters(
@@ -488,6 +648,22 @@ namespace AutonomousIcarus.Adapters
                 pb.InitParametersArray(copyLen);
                 Array.Copy(preview.parameters, pb.parameters, copyLen);
             }
+        }
+
+        private static float ComputeVeinOffsetMeters(PlanetFactory factory, ReservedFootprint fp, Vector3 anchorPos)
+        {
+            if (fp.TargetVeinGroupIndex < 0 || factory.veinGroups == null || fp.TargetVeinGroupIndex >= factory.veinGroups.Length)
+            {
+                return 0f;
+            }
+
+            VeinGroup vg = factory.veinGroups[fp.TargetVeinGroupIndex];
+            if (vg.isNull)
+            {
+                return 0f;
+            }
+
+            return Vector3.Distance(anchorPos, vg.pos);
         }
 
         private static void ReleaseConsumedPrebuild(PlanetData planet, PlanetFactory factory, int prebuildId)

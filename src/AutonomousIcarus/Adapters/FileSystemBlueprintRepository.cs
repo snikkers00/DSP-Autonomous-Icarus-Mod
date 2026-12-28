@@ -48,6 +48,15 @@ namespace AutonomousIcarus.Adapters
 
             if (!Directory.Exists(root))
             {
+                try
+                {
+                    Directory.CreateDirectory(root);
+                }
+                catch (Exception ex)
+                {
+                    _logWarn($"Failed creating IcarusTemplates directory '{root}': {ex.Message}");
+                }
+
                 return result;
             }
 
@@ -80,19 +89,25 @@ namespace AutonomousIcarus.Adapters
                 }
                 catch (Exception ex)
                 {
-                    result.SkippedFiles.Add($"{entry.RelativePath} (read error: {ex.Message})");
+                    string reason = $"read error: {ex.Message}";
+                    result.SkippedFiles.Add($"{entry.RelativePath} ({reason})");
+                    _logWarn($"Skipped template '{entry.RelativePath}': {reason}");
                     continue;
                 }
 
-                // Silently ignore non-blueprint .txt files (e.g. notes.txt, README.txt).
+                // Skip non-blueprint .txt files cleanly and log why so skipped counts are accurate.
                 if (!SnapshotCodec.HasBlueprintHeaderPrefix(raw))
                 {
+                    const string reason = "missing BLUEPRINT: header";
+                    result.SkippedFiles.Add($"{entry.RelativePath} ({reason})");
+                    _logWarn($"Skipped template '{entry.RelativePath}': {reason}");
                     continue;
                 }
 
                 if (!TryParseBlueprintString(raw, out BlueprintData bp, out string parseError))
                 {
                     result.SkippedFiles.Add($"{entry.RelativePath} ({parseError})");
+                    _logWarn($"Skipped template '{entry.RelativePath}': {parseError}");
                     continue;
                 }
 
@@ -102,6 +117,7 @@ namespace AutonomousIcarus.Adapters
                     if (descriptor == null)
                     {
                         result.SkippedFiles.Add($"{entry.RelativePath} ({validationError})");
+                        _logWarn($"Skipped template '{entry.RelativePath}': {validationError}");
                         continue;
                     }
 
@@ -236,7 +252,7 @@ namespace AutonomousIcarus.Adapters
             for (int i = 0; i < bp.buildings.Length; i++)
             {
                 BlueprintBuilding b = bp.buildings[i];
-                if (b == null) continue;
+                if (b == null || b.index < 0) continue;
 
                 int itemId = b.itemId;
                 ItemProto proto = LDB.items?.Select(itemId);
