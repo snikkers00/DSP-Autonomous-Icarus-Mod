@@ -1,0 +1,38 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net472</TargetFramework>
+    <AssemblyName>AutonomousIcarus</AssemblyName>
+    <RootNamespace>AutonomousIcarus</RootNamespace>
+    <Version>0.1.0</Version>
+    <Authors>snikkers00</Authors>
+    <Product>DSP Autonomous Icarus Mod</Product>
+    <Description>Phase 1 MVP remote blueprint construction and Mk.I mining dispatch for Dyson Sphere Program.</Description>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <DebugType>portable</DebugType>
+    <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
+    <RestoreAdditionalProjectSources>https://nuget.bepinex.dev/v3/index.json</RestoreAdditionalProjectSources>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Pinned strictly to BepInEx 5.4.17 (no 6.x prereleases) -->
+    <PackageReference Include="BepInEx.Core" Version="5.4.17" IncludeAssets="compile" />
+    <!-- Pinned to local Steam DSP build 0.10.35.29659 (>= 0.10.35.29131 for PlatformSystem fix) -->
+    <PackageReference Include="DysonSphereProgram.GameLibs" Version="0.10.35.29659-r.0" IncludeAssets="compile" />
+    <!-- NuGet compile ref 1.2.0; Thunderstore runtime dependency CommonAPI-DSPModSave 1.2.2 -->
+    <PackageReference Include="DysonSphereProgram.Modding.DSPModSave" Version="1.2.0" IncludeAssets="compile" />
+    <!-- DSP 0.10.35 uses Unity 2022.3.62; not bundled inside GameLibs -->
+    <PackageReference Include="UnityEngine.Modules" Version="2022.3.62" IncludeAssets="compile" />
+    <!-- Enables net472 compilation cleanly on Linux without a Windows targeting pack -->
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
+  </ItemGroup>
+
+  <!-- Optional Windows hybrid deploy hook: skipped cleanly on Linux VM when $(DspGameDir) is unset -->
+  <Target Name="DeployToDspPlugins" AfterTargets="Build" Condition="'$(DspGameDir)' != '' And Exists('$(DspGameDir)')">
+    <PropertyGroup>
+      <DspPluginDeployDir>$(DspGameDir)\BepInEx\plugins\AutonomousIcarus</DspPluginDeployDir>
+    </PropertyGroup>
+    <MakeDir Directories="$(DspPluginDeployDir)" />
+    <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(DspPluginDeployDir)" SkipUnchangedFiles="true" />
+    <Message Importance="high" Text="[AutonomousIcarus] Deployed $(TargetFileName) -> $(DspPluginDeployDir)" />
+  </Target>
+</Project>
