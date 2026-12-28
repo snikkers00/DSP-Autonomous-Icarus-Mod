@@ -38,7 +38,10 @@ namespace AutonomousIcarus
             var planets = new PlanetDataAdapter();
             var blueprints = new FileSystemBlueprintRepository(msg => Logger.LogWarning(msg));
             var materials = new IlsMaterialSourceAdapter();
-            var pending = new PendingMilestoneAdapters();
+            var veinSolver = new Mk1VeinPlacementSolver();
+            var anchorAllocator = new OpenGridAnchorAllocator();
+            var terrainReform = new PlatformTerrainReformAdapter();
+            var stamper = new PendingStamperAdapter();
 
             var options = new RemoteOrderServiceOptions
             {
@@ -54,15 +57,15 @@ namespace AutonomousIcarus
                 planets,
                 blueprints,
                 materials,
-                pending,
-                pending,
-                pending,
-                pending,
+                veinSolver,
+                anchorAllocator,
+                terrainReform,
+                stamper,
                 options,
                 msg => Logger.LogInfo(msg),
                 msg => Logger.LogWarning(msg));
 
-            _window = new RemoteOpsWindow(_orderService, blueprints, planets, materials, clock);
+            _window = new RemoteOpsWindow(_orderService, blueprints, planets, materials, clock, veinSolver, anchorAllocator, terrainReform);
 
             GameLifecyclePatches.OnSimulationTick = tick => _orderService.Tick(tick);
             GameLifecyclePatches.OnBeforeSaveGame = () => _orderService.FlushActiveStampsForSave();

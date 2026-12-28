@@ -36,9 +36,13 @@ namespace AutonomousIcarus.UI
         private readonly IPlanetDataAdapter _planets;
         private readonly IMaterialSourceAdapter _materials;
         private readonly IGameClockAdapter _clock;
+        private readonly IVeinPlacementSolver _veinSolver;
+        private readonly IAnchorAllocator _anchorAllocator;
+        private readonly ITerrainReformAdapter _terrainReform;
 
         private TemplateScanResult _lastScan = new TemplateScanResult();
         private bool _hasScannedOnce;
+        private string _sitePreviewSummary = string.Empty;
 
         public bool IsOpen => _state.IsOpen;
 
@@ -47,13 +51,19 @@ namespace AutonomousIcarus.UI
             IBlueprintRepository blueprints,
             IPlanetDataAdapter planets,
             IMaterialSourceAdapter materials,
-            IGameClockAdapter clock)
+            IGameClockAdapter clock,
+            IVeinPlacementSolver veinSolver,
+            IAnchorAllocator anchorAllocator,
+            ITerrainReformAdapter terrainReform)
         {
             _orderService = orderService;
             _blueprints = blueprints;
             _planets = planets;
             _materials = materials;
             _clock = clock;
+            _veinSolver = veinSolver;
+            _anchorAllocator = anchorAllocator;
+            _terrainReform = terrainReform;
         }
 
         public void Toggle()
@@ -82,6 +92,7 @@ namespace AutonomousIcarus.UI
             _state.ResetTransient();
             _hasScannedOnce = false;
             _lastScan = new TemplateScanResult();
+            _sitePreviewSummary = string.Empty;
             ImguiInputBlockPatch.Reset();
         }
 
@@ -328,9 +339,20 @@ namespace AutonomousIcarus.UI
                     string itemName = _clock.GetItemDisplayName(req.ItemId);
                     GUILayout.Label($"  - {itemName}: {have}/{req.Count}");
                 }
+                if (!string.IsNullOrEmpty(_sitePreviewSummary))
+                {
+                    GUILayout.Label($"Site Estimate: {_sitePreviewSummary}");
+                }
             }
 
             GUILayout.FlexibleSpace();
+
+            GUILayout.BeginHorizontal();
+            GUI.enabled = selectedTemplate != null && _state.SelectedTargetPlanetId > 0;
+            if (GUILayout.Button("Preview Site / Soil", GUILayout.Height(30), GUILayout.Width(165)))
+            {
+                ComputeSitePreview(selectedTemplate);
+            }
 
             GUI.enabled = selectedTemplate != null && _orderService.SelectedSourceHubPlanetId > 0 && _state.SelectedTargetPlanetId > 0;
             if (GUILayout.Button("Queue Remote Order", GUILayout.Height(30)))
@@ -352,6 +374,58 @@ namespace AutonomousIcarus.UI
                 }
             }
             GUI.enabled = true;
+            GUILayout.EndHorizontal();
+        }
+
+        private void ComputeSitePreview(TemplateDescriptor tmpl)
+        {
+            var previewSnapshot = new TemplateSnapshot
+            {
+                RelativePath = tmpl.RelativePath,
+                DisplayName = tmpl.DisplayName,
+                BuildingCount = tmpl.BuildingCount,
+                AreaWidth = tmpl.AreaWidth,
+                AreaHeight = tmpl.AreaHeight,
+                ContainsMk1Miner = tmpl.ContainsMk1Miner
+            };
+
+            PlacementResult placement = _state.UseMk1MiningMode
+                ? _veinSolver.TryFindMk1MiningAnchor(
+                    _state.SelectedTargetPlanetId,
+                    SolidOreOptions[_state.SelectedVeinTypeIndex].VeinTypeId,
+                    previewSnapshot,
+                    _orderService.ActiveFootprints)
+                : _anchorAllocator.TryAllocateOpenGridAnchor(
+                    _state.SelectedTargetPlanetId,
+                    previewSnapshot,
+                    _orderService.ActiveFootprints);
+
+            if (!placement.Succeeded || placement.Footprint == null)
+            {
+                _sitePreviewSummary = $"No valid site ({placement.ErrorMessage})";
+                return;
+            }
+
+            TerrainReformEstimate est = _terrainReform.EstimateReform(
+                _state.SelectedTargetPlanetId,
+                placement.Footprint,
+                previewSnapshot);
+
+            if (!est.IsValid)
+            {
+                _sitePreviewSummary = $"Terrain error ({est.ErrorMessage})";
+                return;
+            }
+
+            string sandSign = est.NetSandDelta > 0
+                ? $"-{est.NetSandDelta:N0} spend"
+                : $"+{Math.Abs(est.NetSandDelta):N0} gain";
+            string deficitTag = (_clock.PlayerSandCount - est.NetSandDelta) < 0 ? " [INSUFFICIENT SOIL]" : string.Empty;
+            string veinTag = placement.Footprint.TargetVeinGroupIndex >= 0
+                ? $" | VeinGroup #{placement.Footprint.TargetVeinGroupIndex}"
+                : string.Empty;
+
+            _sitePreviewSummary = $"Foundations: {est.RequiredFoundations} | Net Soil: {sandSign}{deficitTag}{veinTag} (veins exposed)";
         }
 
         private void DrawOrdersTab()

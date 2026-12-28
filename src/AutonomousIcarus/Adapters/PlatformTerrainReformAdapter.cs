@@ -1,0 +1,491 @@
+using System;
+using System.Collections.Generic;
+using AutonomousIcarus.Core.Interfaces;
+using AutonomousIcarus.Core.Models;
+using AutonomousIcarus.Core.Services;
+using UnityEngine;
+
+namespace AutonomousIcarus.Adapters
+{
+    /// <summary>
+    /// Auto-Foundations (item 1131) & Soil Pile (sandCount) estimator/applier grounded in verified
+    /// DSP 0.10.35.29659 ComputeFlattenTerrainReform / FlattenTerrainReform / PlatformSystem internals.
+    ///
+    /// Critical unloaded-planet safety invariants:
+    /// - Never calls PlanetFactory.FlattenTerrainReform directly when !planet.loaded (would NRE on null planet.physics / gpuiManager).
+    /// - Checks out PlanetRawData via PlanetData.GetUnloadedCopy + RegenerateRawDataImmediately when !planet.loaded,
+    ///   commits modData back to planet.modData, and releases the copy cleanly.
+    /// - Writes PlatformSystem.SetReformType directly (verified pure byte-array write; zero GPU calls).
+    /// - Always leaves mineral veins exposed (never buries veins; raises submerged veins to modified terrain surface).
+    /// </summary>
+    public sealed class PlatformTerrainReformAdapter : ITerrainReformAdapter
+    {
+        private const int DefaultFoundationReformType = 1; // Standard foundation tile
+        private const float VeinExposureExclusionRadius = 3.2f;
+        private const float DefaultFade0 = 3f;
+
+        public TerrainReformEstimate EstimateReform(
+            int targetPlanetId,
+            ReservedFootprint footprint,
+            TemplateSnapshot snapshot)
+        {
+            if (footprint == null)
+            {
+                return Invalid("Footprint is null.");
+            }
+
+            if (!UnloadedPlanetHelper.TryGetOrCreateTargetFactory(targetPlanetId, out PlanetData planet, out PlanetFactory factory, out string err))
+            {
+                return Invalid(err);
+            }
+
+            PlanetData tempCopy = null;
+            try
+            {
+                PlanetRawData rawData = UnloadedPlanetHelper.CheckoutRawData(planet, out tempCopy);
+                if (rawData == null)
+                {
+                    return Invalid($"Unable to resolve PlanetRawData for '{planet.displayName}'.");
+                }
+
+                CollectFootprintReformTargets(
+                    planet,
+                    factory,
+                    footprint,
+                    snapshot,
+                    out Vector3 center,
+                    out float radius,
+                    out List<Vector3> samplePoints,
+                    out List<int> unreformedTileIndices);
+
+                if (samplePoints.Count == 0)
+                {
+                    return new TerrainReformEstimate
+                    {
+                        IsValid = true,
+                        RequiredFoundations = 0,
+                        CostSandCount = 0,
+                        GetSandCount = 0
+                    };
+                }
+
+                ComputeHeightfieldChanges(
+                    planet,
+                    rawData,
+                    samplePoints,
+                    center,
+                    radius,
+                    out Dictionary<int, int> levelChanges,
+                    out int costSand,
+                    out int getSand);
+
+                return new TerrainReformEstimate
+                {
+                    IsValid = true,
+                    RequiredFoundations = unreformedTileIndices.Count,
+                    CostSandCount = costSand,
+                    GetSandCount = getSand
+                };
+            }
+            catch (Exception ex)
+            {
+                return Invalid($"Terrain estimation error: {ex.Message}");
+            }
+            finally
+            {
+                UnloadedPlanetHelper.CommitAndReleaseRawData(planet, tempCopy, commitModData: false);
+            }
+        }
+
+        public bool TryApplyReform(
+            int targetPlanetId,
+            ReservedFootprint footprint,
+            TemplateSnapshot snapshot,
+            long expectedNetSandDelta,
+            out string error)
+        {
+            if (footprint == null)
+            {
+                error = "Footprint is null.";
+                return false;
+            }
+
+            if (!UnloadedPlanetHelper.TryGetOrCreateTargetFactory(targetPlanetId, out PlanetData planet, out PlanetFactory factory, out error))
+            {
+                return false;
+            }
+
+            PlanetData tempCopy = null;
+            bool shouldCommitModData = false;
+            try
+            {
+                PlanetRawData rawData = UnloadedPlanetHelper.CheckoutRawData(planet, out tempCopy);
+                if (rawData == null)
+                {
+                    error = $"Unable to checkout PlanetRawData for '{planet.displayName}'.";
+                    return false;
+                }
+
+                CollectFootprintReformTargets(
+                    planet,
+                    factory,
+                    footprint,
+                    snapshot,
+                    out Vector3 center,
+                    out float radius,
+                    out List<Vector3> samplePoints,
+                    out List<int> unreformedTileIndices);
+
+                if (samplePoints.Count == 0)
+                {
+                    error = string.Empty;
+                    return true;
+                }
+
+                ComputeHeightfieldChanges(
+                    planet,
+                    rawData,
+                    samplePoints,
+                    center,
+                    radius,
+                    out Dictionary<int, int> levelChanges,
+                    out _,
+                    out _);
+
+                // 1. Apply PlatformSystem foundation tiles (verified pure byte write; safe on unloaded planets).
+                PlatformSystem platform = factory.platformSystem;
+                platform.EnsureReformData();
+                for (int i = 0; i < unreformedTileIndices.Count; i++)
+                {
+                    int idx = unreformedTileIndices[i];
+                    if (idx >= 0 && platform.reformData != null && idx < platform.reformData.Length)
+                    {
+                        if (!platform.IsReformBanned(idx))
+                        {
+                            platform.SetReformType(idx, DefaultFoundationReformType);
+                        }
+                    }
+                }
+
+                // 2. Apply terrain heightfield flattening matching DSP 0.10.35.29659 FlattenTerrainReform math.
+                ushort[] heightData = rawData.heightData;
+                short baseHeight = (short)(planet.realRadius * 100f + 20f);
+                bool levelized = planet.levelized;
+                int targetPlane = Mathf.RoundToInt((center.magnitude - 0.2f - planet.realRadius) / 1.3333333f);
+                int minLevelizedHeight = targetPlane * 133 + baseHeight - 60;
+
+                foreach (KeyValuePair<int, int> kv in levelChanges)
+                {
+                    if (kv.Value <= 0) continue;
+
+                    ushort h = heightData[kv.Key];
+                    if (levelized && h < minLevelizedHeight)
+                    {
+                        continue;
+                    }
+
+                    if (levelized && rawData.GetModLevel(kv.Key) < 3)
+                    {
+                        rawData.SetModPlane(kv.Key, targetPlane);
+                    }
+
+                    if (planet.loaded && tempCopy == null)
+                    {
+                        planet.AddHeightMapModLevel(kv.Key, kv.Value);
+                    }
+                    else
+                    {
+                        rawData.SetModLevel(kv.Key, kv.Value);
+                    }
+                }
+
+                shouldCommitModData = tempCopy != null;
+
+                // 3. Exposed veins guarantee (veinBuried = false): never bury veins; raise any submerged veins to surface.
+                EnsureNearbyVeinsRemainExposed(planet, factory, rawData, center, radius + DefaultFade0 + 9f);
+
+                // 4. Refresh meshes ONLY if the planet is currently loaded in Unity.
+                if (planet.loaded && tempCopy == null)
+                {
+                    bool dirty = planet.UpdateDirtyMeshes();
+                    if (GameMain.isRunning && dirty)
+                    {
+                        factory.RenderLocalPlanetHeightmap();
+                    }
+
+                    if (dirty)
+                    {
+                        PlanetAlgorithm.CalcLandPercent(planet);
+                    }
+                }
+
+                error = string.Empty;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                shouldCommitModData = false;
+                error = $"Failed applying terrain reform: {ex.Message}";
+                return false;
+            }
+            finally
+            {
+                UnloadedPlanetHelper.CommitAndReleaseRawData(planet, tempCopy, shouldCommitModData);
+            }
+        }
+
+        private static void CollectFootprintReformTargets(
+            PlanetData planet,
+            PlanetFactory factory,
+            ReservedFootprint footprint,
+            TemplateSnapshot snapshot,
+            out Vector3 center,
+            out float radius,
+            out List<Vector3> samplePoints,
+            out List<int> unreformedTileIndices)
+        {
+            samplePoints = new List<Vector3>();
+            unreformedTileIndices = new List<int>();
+
+            float surfaceRadius = planet.realRadius + 0.2f;
+            center = new Vector3(footprint.AnchorX, footprint.AnchorY, footprint.AnchorZ);
+            if (center.sqrMagnitude < 1f)
+            {
+                center = Vector3.right * surfaceRadius;
+            }
+            else
+            {
+                center = center.normalized * surfaceRadius;
+            }
+
+            int widthGrids = Math.Max(4, snapshot?.AreaWidth ?? 8);
+            int heightGrids = Math.Max(4, snapshot?.AreaHeight ?? 8);
+
+            // 1 DSP building grid ~ 1.25m; 1 Foundation reform cell ~ 3.2m (step every 2.5m to cover all tiles).
+            float halfW = widthGrids * 0.65f + 1.5f;
+            float halfH = heightGrids * 0.65f + 1.5f;
+            radius = Mathf.Sqrt(halfW * halfW + halfH * halfH);
+
+            Quaternion frame = Maths.SphericalRotation(center, footprint.AnchorYawDeg);
+            Vector3 right = frame * Vector3.right;
+            Vector3 forward = frame * Vector3.forward;
+
+            PlatformSystem platform = factory.platformSystem;
+            platform.EnsureReformData();
+            var seenIndices = new HashSet<int>();
+
+            const float stepMeters = 2.5f;
+            for (float x = -halfW; x <= halfW; x += stepMeters)
+            {
+                for (float z = -halfH; z <= halfH; z += stepMeters)
+                {
+                    Vector3 p = (center + right * x + forward * z).normalized * surfaceRadius;
+
+                    // Exposed veins rule: skip foundation placement directly over mineral veins.
+                    if (IsOverExposedVein(factory, p, VeinExposureExclusionRadius))
+                    {
+                        continue;
+                    }
+
+                    samplePoints.Add(p);
+
+                    int reformIdx = platform.GetReformIndexForPosition(p);
+                    if (reformIdx >= 0 && platform.reformData != null && reformIdx < platform.reformData.Length)
+                    {
+                        if (seenIndices.Add(reformIdx) && !platform.IsReformBanned(reformIdx))
+                        {
+                            int curType = platform.GetReformType(reformIdx);
+                            if (!platform.IsTerrainReformed(curType))
+                            {
+                                unreformedTileIndices.Add(reformIdx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        /// <summary>
+        /// Exact port of DSP 0.10.35.29659 PlanetFactory.ComputeFlattenTerrainReform operating on a supplied PlanetRawData
+        /// (works identically on both loaded planets and unloaded PlanetData copies without mutating factory.tmp_levelChanges).
+        /// </summary>
+        private static void ComputeHeightfieldChanges(
+            PlanetData planet,
+            PlanetRawData data,
+            List<Vector3> points,
+            Vector3 center,
+            float radius,
+            out Dictionary<int, int> levelChanges,
+            out int costSandCount,
+            out int getSandCount)
+        {
+            levelChanges = new Dictionary<int, int>();
+            costSandCount = 0;
+            getSandCount = 0;
+
+            Quaternion q = Maths.SphericalRotation(center, 22.5f);
+            float realRadius = planet.realRadius;
+            int targetHeightInt = Mathf.RoundToInt((realRadius + 0.2f) * 100f);
+            Vector3[] vertices = data.vertices;
+            ushort[] heightData = data.heightData;
+
+            float centerDelta = ((float)(int)heightData[data.QueryIndex(center)] - planet.realRadius * 100f + 20f) * 0.01f * 2f;
+            float fade0 = DefaultFade0 + Mathf.Min(9f, Mathf.Abs(centerDelta));
+            float outerRadius = radius + fade0;
+            float outerRadiusSqr = outerRadius * outerRadius;
+            float vertexSpacing = realRadius * Mathf.PI / (planet.precision * 2f);
+            int searchSteps = Mathf.CeilToInt(outerRadius * 1.414f / vertexSpacing * 1.5f + 0.5f);
+
+            Vector3[] probeCenters =
+            {
+                center,
+                center + q * (new Vector3(0f, 0f, 1.414f) * outerRadius),
+                center + q * (new Vector3(0f, 0f, -1.414f) * outerRadius),
+                center + q * (new Vector3(1.414f, 0f, 0f) * outerRadius),
+                center + q * (new Vector3(-1.414f, 0f, 0f) * outerRadius),
+                center + q * (new Vector3(1f, 0f, 1f) * outerRadius),
+                center + q * (new Vector3(-1f, 0f, -1f) * outerRadius),
+                center + q * (new Vector3(1f, 0f, -1f) * outerRadius),
+                center + q * (new Vector3(-1f, 0f, 1f) * outerRadius)
+            };
+
+            int stride = data.stride;
+            int dataLength = data.dataLength;
+            const float coreSqrDist = 8f;
+            float fade0Sqr = fade0 * fade0;
+            int pointsCount = points.Count;
+
+            for (int pIdx = 0; pIdx < probeCenters.Length; pIdx++)
+            {
+                int baseIdx = data.QueryIndex(probeCenters[pIdx]);
+                for (int j = -searchSteps; j <= searchSteps; j++)
+                {
+                    int rowIdx = baseIdx + j * stride;
+                    if (rowIdx < 0 || rowIdx >= dataLength) continue;
+
+                    for (int k = -searchSteps; k <= searchSteps; k++)
+                    {
+                        int vIdx = rowIdx + k;
+                        if ((uint)vIdx >= (uint)dataLength) continue;
+
+                        Vector3 vPos;
+                        vPos.x = vertices[vIdx].x * realRadius;
+                        vPos.y = vertices[vIdx].y * realRadius;
+                        vPos.z = vertices[vIdx].z * realRadius;
+
+                        float dx = vPos.x - center.x;
+                        float dy = vPos.y - center.y;
+                        float dz = vPos.z - center.z;
+                        if (dx * dx + dy * dy + dz * dz >= outerRadiusSqr || levelChanges.ContainsKey(vIdx))
+                        {
+                            continue;
+                        }
+
+                        float minSqrDist = float.PositiveInfinity;
+                        for (int l = 0; l < pointsCount; l++)
+                        {
+                            float px = points[l].x - vPos.x;
+                            float py = points[l].y - vPos.y;
+                            float pz = points[l].z - vPos.z;
+                            float sqr = px * px + py * py + pz * pz;
+                            if (sqr < minSqrDist) minSqrDist = sqr;
+                        }
+
+                        int currentLevel = data.GetModLevel(vIdx);
+                        int desiredLevel;
+                        if (minSqrDist <= coreSqrDist)
+                        {
+                            desiredLevel = 3;
+                        }
+                        else
+                        {
+                            float excess = minSqrDist - coreSqrDist;
+                            if (excess > fade0Sqr) continue;
+
+                            float ratio = excess / fade0Sqr;
+                            if (ratio <= 0.1111111f) desiredLevel = 2;
+                            else if (ratio <= 0.4444444f) desiredLevel = 1;
+                            else if (ratio < 1f) desiredLevel = 0;
+                            else continue;
+                        }
+
+                        int levelDiff = desiredLevel - currentLevel;
+                        if (desiredLevel >= currentLevel && levelDiff != 0)
+                        {
+                            levelChanges[vIdx] = desiredLevel;
+                            int heightDelta = targetHeightInt - heightData[vIdx];
+                            if (heightDelta < 0)
+                            {
+                                getSandCount -= Mathf.FloorToInt(levelDiff * heightDelta * (2f / 3f));
+                            }
+                            else
+                            {
+                                costSandCount += Mathf.FloorToInt(levelDiff * heightDelta * 0.3333333f);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        private static bool IsOverExposedVein(PlanetFactory factory, Vector3 pos, float exclusionRadius)
+        {
+            if (factory.veinPool == null) return false;
+            float sqr = exclusionRadius * exclusionRadius;
+
+            for (int v = 1; v < factory.veinCursor && v < factory.veinPool.Length; v++)
+            {
+                VeinData vd = factory.veinPool[v];
+                if (vd.id != v || vd.amount <= 0) continue;
+
+                if ((vd.pos - pos).sqrMagnitude <= sqr)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static void EnsureNearbyVeinsRemainExposed(
+            PlanetData planet,
+            PlanetFactory factory,
+            PlanetRawData rawData,
+            Vector3 center,
+            float areaRadius)
+        {
+            if (factory.veinPool == null) return;
+
+            float sqrRadius = areaRadius * areaRadius;
+            float buriedThreshold = planet.realRadius - 45f;
+
+            for (int v = 1; v < factory.veinCursor && v < factory.veinPool.Length; v++)
+            {
+                VeinData vd = factory.veinPool[v];
+                if (vd.id != v || vd.amount <= 0) continue;
+
+                float mag = vd.pos.magnitude;
+                // Do not unbury veins that were already manually buried by the player earlier.
+                if (mag < buriedThreshold) continue;
+
+                Vector3 surfacePos = vd.pos.normalized * planet.realRadius;
+                if ((surfacePos - center).sqrMagnitude > sqrRadius) continue;
+
+                float newHeight = rawData.QueryModifiedHeight(vd.pos) - 0.13f;
+                if (Mathf.Abs(newHeight - mag) > 0.05f)
+                {
+                    factory.veinPool[v].pos = vd.pos.normalized * newHeight;
+                }
+            }
+        }
+
+        private static TerrainReformEstimate Invalid(string msg)
+        {
+            return new TerrainReformEstimate
+            {
+                IsValid = false,
+                ErrorMessage = msg
+            };
+        }
+    }
+}
