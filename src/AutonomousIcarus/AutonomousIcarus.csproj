@@ -3,7 +3,7 @@
     <TargetFramework>net472</TargetFramework>
     <AssemblyName>AutonomousIcarus</AssemblyName>
     <RootNamespace>AutonomousIcarus</RootNamespace>
-    <Version>0.1.0</Version>
+    <Version>0.1.1</Version>
     <Authors>snikkers00</Authors>
     <Product>DSP Autonomous Icarus Mod</Product>
     <Description>Phase 1 MVP remote blueprint construction and Mk.I mining dispatch for Dyson Sphere Program.</Description>

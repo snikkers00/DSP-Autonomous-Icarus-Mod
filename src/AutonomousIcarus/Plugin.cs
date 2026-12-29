@@ -22,7 +22,7 @@ namespace AutonomousIcarus
     {
         public const string PluginGuid = "com.snikkers00.autonomousicarus";
         public const string PluginName = "Autonomous Icarus";
-        public const string PluginVersion = "0.1.0";
+        public const string PluginVersion = "0.1.1";
         private const int MinimumRecommendedDspBuild = 29131;
 
         private Harmony _harmony;
