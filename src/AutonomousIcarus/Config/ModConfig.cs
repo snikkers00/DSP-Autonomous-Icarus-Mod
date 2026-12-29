@@ -11,6 +11,8 @@ namespace AutonomousIcarus.Config
         public ConfigEntry<int> BuildingsPerFrame { get; }
         public ConfigEntry<int> MaxBlueprintBuildings { get; }
         public ConfigEntry<int> QueueEvalIntervalTicks { get; }
+        public ConfigEntry<bool> EnableTerrainFlattening { get; }
+        public ConfigEntry<float> OutpostIlsChargingPowerMW { get; }
 
         public ModConfig(ConfigFile config)
         {
@@ -25,6 +27,20 @@ namespace AutonomousIcarus.Config
                 "BypassMassConstructionCap",
                 true,
                 "Phase 1 MVP: bypass vanilla Mass Construction blueprint facility caps for Autonomous Icarus remote orders only (never modifies vanilla save limits or manual blueprint pasting).");
+
+            EnableTerrainFlattening = config.Bind(
+                "Gameplay",
+                "EnableTerrainFlattening",
+                true,
+                "Enable automatic Foundation placement and terrain flattening (modData + PlatformSystem, veins left exposed). Disable to A/B test placement directly on natural terrain.");
+
+            OutpostIlsChargingPowerMW = config.Bind(
+                "Outpost",
+                "OutpostIlsChargingPowerMW",
+                3.0f,
+                new ConfigDescription(
+                    "Default max charging power (MW) configured on Deterministic Auto-Mine Outpost ILS stations (modest default for early Wind Turbines).",
+                    new AcceptableValueRange<float>(1.0f, 300.0f)));
 
             FixedTransitTicks = config.Bind(
                 "Timing",

@@ -19,7 +19,9 @@ namespace AutonomousIcarus.UI
         public string SelectedTemplateRelativePath { get; set; } = string.Empty;
         public string TemplateFilterText { get; set; } = string.Empty;
         public bool UseMk1MiningMode { get; set; }
+        public bool UseDeterministicOutpostMode { get; set; } = true;
         public int SelectedVeinTypeIndex { get; set; }
+        public int SelectedBeltTierIndex { get; set; }
 
         public Vector2 TemplateScroll { get; set; }
         public Vector2 HubScroll { get; set; }

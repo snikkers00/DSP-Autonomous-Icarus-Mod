@@ -13,6 +13,7 @@ namespace AutonomousIcarus.Core.Models
     public enum OrderKind : byte
     {
         StandardFactory = 0,
-        Mk1Mining = 1
+        Mk1Mining = 1,
+        DeterministicMiningOutpost = 2
     }
 }

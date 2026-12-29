@@ -1,6 +1,6 @@
 {
   "name": "AutonomousIcarus",
-  "version_number": "0.1.0",
+  "version_number": "0.1.1",
   "website_url": "https://github.com/snikkers00/DSP-Autonomous-Icarus-Mod",
   "description": "Phase 1 MVP remote blueprint construction and Mk.I mining dispatch from an active ILS Source Hub planet.",
   "dependencies": [

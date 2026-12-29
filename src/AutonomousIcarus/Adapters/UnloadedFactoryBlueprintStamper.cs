@@ -8,28 +8,23 @@ using UnityEngine;
 namespace AutonomousIcarus.Adapters
 {
     /// <summary>
-    /// Milestone 1E: Time-sliced, main-thread, unloaded PlanetFactory stamping engine grounded in verified
-    /// DSP 0.10.35.29659 RefreshBuildPreview / AddEntityDataWithComponents / CreateEntityLogicComponents /
-    /// ApplyPrebuildParametersToEntity internals.
-    ///
-    /// Strategy (confirmed against local ILSpy snippets):
-    /// - Never calls BuildFinally directly (touches player.controller.actionBuild on localPlanet).
-    /// - Places buildings at the anchor's actual local ground elevation (via PlatformTerrainReformAdapter.GetLocalBaseElevation)
-    ///   so highland/snowy planets never get deep trenches carved below surrounding snow.
-    /// - Allocates data-only PrebuildData entries (AddPrebuildData) + wires full connection graph (WriteObjectConn)
-    ///   using both BuildPreview links and BlueprintBuilding.outputObj/inputObj fallbacks.
-    /// - Converts prebuilds to live entities in dependency-ordered chunks per frame via AddEntityDataWithComponents.
-    /// - Suppresses EntityAutoReplenishIfNeeded via IsStampingHeadless (Phase 1 Rule #7).
+    /// Time-sliced, main-thread, unloaded PlanetFactory stamping engine supporting both:
+    /// 1. Existing Blueprint stamping (StandardFactory / Mk1Mining)
+    /// 2. Deterministic Mining Outpost stamping (1x Mk.I Miner + 1x ILS + straight Belt chain + auto-scaled Wind Turbines)
     /// </summary>
     public sealed class UnloadedFactoryBlueprintStamper : IBlueprintStamper
     {
         public static bool IsStampingHeadless { get; private set; }
 
         private readonly Action<string> _logInfo;
+        private readonly Func<bool> _isTerrainFlatteningEnabled;
 
-        public UnloadedFactoryBlueprintStamper(Action<string> logInfo = null)
+        public UnloadedFactoryBlueprintStamper(
+            Action<string> logInfo = null,
+            Func<bool> isTerrainFlatteningEnabled = null)
         {
             _logInfo = logInfo ?? (_ => { });
+            _isTerrainFlatteningEnabled = isTerrainFlatteningEnabled ?? (() => true);
         }
 
         private sealed class StampingContext
@@ -38,6 +33,11 @@ namespace AutonomousIcarus.Adapters
             public PlanetData Planet;
             public PlanetFactory Factory;
             public BlueprintData Blueprint;
+            public AutoOutpostPlan OutpostPlan;
+            public int OutpostIlsPrebuildId;
+            public int OutpostLastBeltPrebuildId;
+            public int OutpostIlsEntityId;
+            public int OutpostLastBeltEntityId;
             public bool CreatedTempAux;
             public List<int> OrderedPrebuildIds = new List<int>();
             public int NextIndex;
@@ -61,9 +61,9 @@ namespace AutonomousIcarus.Adapters
             if (!SnapshotCodec.VerifySnapshotIntegrity(
                 order.Snapshot.CompressedBase64Payload,
                 order.Snapshot.Sha256Hex,
-                out string bpString))
+                out string payloadText))
             {
-                throw new InvalidOperationException("Immutable blueprint snapshot failed SHA-256 integrity verification.");
+                throw new InvalidOperationException("Immutable snapshot failed SHA-256 integrity verification.");
             }
 
             if (!UnloadedPlanetHelper.TryGetOrCreateTargetFactory(
@@ -75,6 +75,122 @@ namespace AutonomousIcarus.Adapters
                 throw new InvalidOperationException(factoryErr);
             }
 
+            if (order.Kind == OrderKind.DeterministicMiningOutpost)
+            {
+                return BeginDeterministicOutpostStamp(order, planet, factory, payloadText);
+            }
+
+            return BeginBlueprintStamp(order, planet, factory, payloadText);
+        }
+
+        private StampSession BeginDeterministicOutpostStamp(
+            RemoteBuildOrder order,
+            PlanetData planet,
+            PlanetFactory factory,
+            string payloadText)
+        {
+            if (!AutoOutpostPlan.TryDeserializeFromText(payloadText, out AutoOutpostPlan plan))
+            {
+                throw new InvalidOperationException("Failed to deserialize AutoOutpostPlan payload.");
+            }
+
+            var ctx = new StampingContext
+            {
+                OrderId = order.OrderId,
+                Planet = planet,
+                Factory = factory,
+                OutpostPlan = plan,
+                SoilDelta = order.DeductedNetSandDelta
+            };
+
+            PlanetData tempCopy = null;
+            try
+            {
+                bool flatteningEnabled = _isTerrainFlatteningEnabled();
+                PlanetRawData rawData = UnloadedPlanetHelper.CheckoutRawData(planet, out tempCopy);
+
+                ReservedFootprint fp = order.ReservedFootprint;
+                Vector3 rawAnchor = new Vector3(fp.AnchorX, fp.AnchorY, fp.AnchorZ);
+                Vector3 anchorDir = rawAnchor.sqrMagnitude > 1f ? rawAnchor.normalized : Vector3.right;
+                float baseElevation = PlatformTerrainReformAdapter.ResolveBuildElevation(planet, rawData, anchorDir, flatteningEnabled);
+
+                ctx.BaseElevation = baseElevation;
+                ctx.AnchorLatDeg = BlueprintUtils.GetLatitudeRad(anchorDir) * Mathf.Rad2Deg;
+                ctx.AnchorLngDeg = BlueprintUtils.GetLongitudeRad(anchorDir) * Mathf.Rad2Deg;
+                ctx.VeinOffsetMeters = ComputeVeinOffsetMeters(factory, fp, new Vector3(plan.Miner.X, plan.Miner.Y, plan.Miner.Z));
+
+                // 1. Add ILS Prebuild
+                int ilsPbId = AddSimpleOutpostPrebuild(planet, factory, rawData, flatteningEnabled, plan.Ils, out _);
+                ctx.OutpostIlsPrebuildId = ilsPbId;
+
+                // 2. Add Mining Machine (Mk.I) Prebuild with covered vein IDs bound in parameters[]
+                int minerPbId = AddMinerOutpostPrebuild(planet, factory, rawData, flatteningEnabled, plan);
+
+                // 3. Add Wind Turbine Prebuilds
+                var windPbIds = new List<int>(plan.WindTurbines.Count);
+                for (int i = 0; i < plan.WindTurbines.Count; i++)
+                {
+                    windPbIds.Add(AddSimpleOutpostPrebuild(planet, factory, rawData, flatteningEnabled, plan.WindTurbines[i], out _));
+                }
+
+                // 4. Add Belt Chain Prebuilds
+                var beltPbIds = new List<int>(plan.Belts.Count);
+                for (int i = 0; i < plan.Belts.Count; i++)
+                {
+                    beltPbIds.Add(AddSimpleOutpostPrebuild(planet, factory, rawData, flatteningEnabled, plan.Belts[i], out _));
+                }
+
+                // 5. Wire straight belt path: Miner(0) -> Belt[0](1), Belt[k](0) -> Belt[k+1](1), Belt[last](0) -> ILS(slot)
+                if (beltPbIds.Count > 0)
+                {
+                    factory.WriteObjectConn(-minerPbId, 0, isOutput: true, -beltPbIds[0], 1);
+                    ctx.ConnectionsWired++;
+
+                    for (int i = 0; i < beltPbIds.Count - 1; i++)
+                    {
+                        factory.WriteObjectConn(-beltPbIds[i], 0, isOutput: true, -beltPbIds[i + 1], 1);
+                        ctx.ConnectionsWired++;
+                    }
+
+                    int lastBeltPb = beltPbIds[beltPbIds.Count - 1];
+                    ctx.OutpostLastBeltPrebuildId = lastBeltPb;
+                    factory.WriteObjectConn(-lastBeltPb, 0, isOutput: true, -ilsPbId, plan.IlsInputSlotIndex);
+                    ctx.ConnectionsWired++;
+                }
+
+                // Dependency conversion order: ILS -> Miner -> Wind Turbines -> Belts (in forward order from Miner to ILS)
+                ctx.OrderedPrebuildIds.Add(ilsPbId);
+                ctx.OrderedPrebuildIds.Add(minerPbId);
+                ctx.OrderedPrebuildIds.AddRange(windPbIds);
+                ctx.OrderedPrebuildIds.AddRange(beltPbIds);
+
+                return new StampSession
+                {
+                    OrderId = order.OrderId,
+                    TargetPlanetId = order.TargetPlanetId,
+                    TotalBuildings = ctx.OrderedPrebuildIds.Count,
+                    StampedCount = 0,
+                    IsComplete = ctx.OrderedPrebuildIds.Count == 0,
+                    InternalState = ctx
+                };
+            }
+            catch
+            {
+                CleanupContext(ctx, rollbackEntities: true);
+                throw;
+            }
+            finally
+            {
+                UnloadedPlanetHelper.CommitAndReleaseRawData(planet, tempCopy, commitModData: false);
+            }
+        }
+
+        private StampSession BeginBlueprintStamp(
+            RemoteBuildOrder order,
+            PlanetData planet,
+            PlanetFactory factory,
+            string bpString)
+        {
             BlueprintData bp = BlueprintData.CreateNew();
             BlueprintDataIOError err = bp.FromBase64String(bpString);
             if (err != BlueprintDataIOError.OK || !bp.isValid || bp.buildings == null || bp.buildings.Length == 0)
@@ -104,12 +220,12 @@ namespace AutonomousIcarus.Adapters
                     ctx.CreatedTempAux = true;
                 }
 
-                // Resolve anchor's actual local ground elevation so buildings match flattened snow/terrain elevation.
+                bool flatteningEnabled = _isTerrainFlatteningEnabled();
                 ReservedFootprint fp = order.ReservedFootprint;
                 Vector3 rawAnchor = new Vector3(fp.AnchorX, fp.AnchorY, fp.AnchorZ);
                 Vector3 anchorDir = rawAnchor.sqrMagnitude > 1f ? rawAnchor.normalized : Vector3.right;
                 PlanetRawData rawData = UnloadedPlanetHelper.CheckoutRawData(planet, out tempCopy);
-                float baseElevation = PlatformTerrainReformAdapter.GetLocalBaseElevation(planet, rawData, anchorDir);
+                float baseElevation = PlatformTerrainReformAdapter.ResolveBuildElevation(planet, rawData, anchorDir, flatteningEnabled);
 
                 ctx.BaseElevation = baseElevation;
                 ctx.AnchorLatDeg = BlueprintUtils.GetLatitudeRad(anchorDir) * Mathf.Rad2Deg;
@@ -192,6 +308,15 @@ namespace AutonomousIcarus.Adapters
                         throw new InvalidOperationException($"AddEntityDataWithComponents returned 0 for protoId {pb.protoId}.");
                     }
 
+                    if (prebuildId == ctx.OutpostIlsPrebuildId)
+                    {
+                        ctx.OutpostIlsEntityId = entityId;
+                    }
+                    else if (prebuildId == ctx.OutpostLastBeltPrebuildId)
+                    {
+                        ctx.OutpostLastBeltEntityId = entityId;
+                    }
+
                     ctx.StampedEntityIds.Add(entityId);
                     ReleaseConsumedPrebuild(ctx.Planet, ctx.Factory, prebuildId);
                     GameMain.history?.MarkItemBuilt(pb.protoId, 1);
@@ -203,6 +328,11 @@ namespace AutonomousIcarus.Adapters
                 bool completed = ctx.NextIndex >= ctx.OrderedPrebuildIds.Count;
                 if (completed)
                 {
+                    if (ctx.OutpostPlan != null)
+                    {
+                        FinalizeDeterministicOutpostStation(ctx);
+                    }
+
                     session.IsComplete = true;
                     _logInfo(
                         $"[Stamp Complete] order={ctx.OrderId.ToString().Substring(0, 8)} planet={ctx.Planet.displayName} " +
@@ -242,6 +372,181 @@ namespace AutonomousIcarus.Adapters
             }
         }
 
+        private static void FinalizeDeterministicOutpostStation(StampingContext ctx)
+        {
+            AutoOutpostPlan plan = ctx.OutpostPlan;
+            PlanetFactory factory = ctx.Factory;
+
+            if (ctx.OutpostIlsEntityId <= 0 || ctx.OutpostIlsEntityId >= factory.entityPool.Length)
+            {
+                return;
+            }
+
+            int stationId = factory.entityPool[ctx.OutpostIlsEntityId].stationId;
+            if (stationId <= 0 || factory.transport?.stationPool == null || stationId >= factory.transport.stationPool.Length)
+            {
+                return;
+            }
+
+            StationComponent station = factory.transport.stationPool[stationId];
+            if (station == null)
+            {
+                return;
+            }
+
+            // Configure ILS slot 0 to store & supply the mined ore (local & remote Supply).
+            ItemProto ilsProto = LDB.items?.Select(DeterministicMiningOutpostPlanner.IlsItemId);
+            int maxStorage = ilsProto?.prefabDesc?.stationMaxItemCount > 0 ? ilsProto.prefabDesc.stationMaxItemCount : 10000;
+            if (plan.OreItemId > 0)
+            {
+                factory.transport.SetStationStorage(
+                    stationId,
+                    storageIdx: 0,
+                    itemId: plan.OreItemId,
+                    itemCountMax: maxStorage,
+                    localLogic: ELogisticStorage.Supply,
+                    remoteLogic: ELogisticStorage.Supply,
+                    player: GameMain.mainPlayer);
+            }
+
+            // Configure modest charging power suitable for early Wind Turbines.
+            if (station.pcId > 0 && factory.powerSystem?.consumerPool != null && station.pcId < factory.powerSystem.consumerPool.Length)
+            {
+                factory.powerSystem.consumerPool[station.pcId].workEnergyPerTick = plan.IlsChargingEnergyPerTick;
+            }
+
+            // Bind ILS input belt slot directly to the last belt in the chain + storage slot 0 (1-based index = 1).
+            int slotIdx = plan.IlsInputSlotIndex;
+            if (station.slots != null && slotIdx >= 0 && slotIdx < station.slots.Length)
+            {
+                station.slots[slotIdx].dir = IODir.Input;
+                station.slots[slotIdx].storageIdx = 1;
+                if (ctx.OutpostLastBeltEntityId > 0 && ctx.OutpostLastBeltEntityId < factory.entityPool.Length)
+                {
+                    int lastBeltId = factory.entityPool[ctx.OutpostLastBeltEntityId].beltId;
+                    if (lastBeltId > 0)
+                    {
+                        station.slots[slotIdx].beltId = lastBeltId;
+                    }
+                }
+            }
+
+            factory.transport.RefreshStationTraffic(stationId);
+            if (station.isStellar && factory.gameData?.galacticTransport != null)
+            {
+                factory.gameData.galacticTransport.RefreshTraffic(station.gid);
+            }
+        }
+
+        private static int AddSimpleOutpostPrebuild(
+            PlanetData planet,
+            PlanetFactory factory,
+            PlanetRawData rawData,
+            bool flatteningEnabled,
+            OutpostBuildingPose pose,
+            out PrebuildData created)
+        {
+            ItemProto proto = LDB.items?.Select(pose.ItemId);
+            if (proto == null)
+            {
+                throw new InvalidOperationException($"Missing ItemProto #{pose.ItemId} in LDB.");
+            }
+
+            Vector3 dir = new Vector3(pose.X, pose.Y, pose.Z).normalized;
+            float elev = PlatformTerrainReformAdapter.ResolveBuildElevation(planet, rawData, dir, flatteningEnabled);
+            Vector3 pos = dir * elev;
+            Quaternion rot = Maths.SphericalRotation(pos, pose.YawDeg);
+
+            created = new PrebuildData
+            {
+                protoId = (short)proto.ID,
+                modelIndex = (short)proto.ModelIndex,
+                pos = pos,
+                rot = rot,
+                pos2 = pos,
+                rot2 = rot,
+                itemRequired = 0
+            };
+
+            int pbId = factory.AddPrebuildData(created);
+            if (pbId <= 0)
+            {
+                throw new InvalidOperationException($"AddPrebuildData failed for outpost item #{proto.ID}.");
+            }
+
+            return pbId;
+        }
+
+        private static int AddMinerOutpostPrebuild(
+            PlanetData planet,
+            PlanetFactory factory,
+            PlanetRawData rawData,
+            bool flatteningEnabled,
+            AutoOutpostPlan plan)
+        {
+            ItemProto proto = LDB.items?.Select(plan.Miner.ItemId);
+            if (proto?.prefabDesc == null)
+            {
+                throw new InvalidOperationException("Missing Mining Machine (Mk.I) proto in LDB.");
+            }
+
+            Vector3 dir = new Vector3(plan.Miner.X, plan.Miner.Y, plan.Miner.Z).normalized;
+            float elev = PlatformTerrainReformAdapter.ResolveBuildElevation(planet, rawData, dir, flatteningEnabled);
+            Vector3 pos = dir * elev;
+            Quaternion rot = Maths.SphericalRotation(pos, plan.Miner.YawDeg);
+
+            var pb = new PrebuildData
+            {
+                protoId = (short)proto.ID,
+                modelIndex = (short)proto.ModelIndex,
+                pos = pos,
+                rot = rot,
+                pos2 = pos,
+                rot2 = rot,
+                filterId = plan.OreItemId,
+                itemRequired = 0
+            };
+
+            // Re-verify all in-range veins at final stamped pose so CreateEntityLogicComponents binds them cleanly.
+            var matchedVeins = new List<int>();
+            var lPose = new Pose(pos, rot);
+            if (factory.veinPool != null)
+            {
+                for (int v = 1; v < factory.veinCursor && v < factory.veinPool.Length; v++)
+                {
+                    VeinData vd = factory.veinPool[v];
+                    if (vd.id != v || vd.amount <= 0) continue;
+                    if (plan.VeinTypeId > 0 && (int)vd.type != plan.VeinTypeId) continue;
+
+                    if (MinerComponent.IsTargetVeinInRange(vd.pos, lPose, proto.prefabDesc))
+                    {
+                        matchedVeins.Add(v);
+                        if (pb.filterId == 0 && vd.productId > 0)
+                        {
+                            pb.filterId = vd.productId;
+                        }
+                    }
+                }
+            }
+
+            if (matchedVeins.Count > 0)
+            {
+                pb.InitParametersArray(matchedVeins.Count);
+                for (int i = 0; i < matchedVeins.Count; i++)
+                {
+                    pb.parameters[i] = matchedVeins[i];
+                }
+            }
+
+            int pbId = factory.AddPrebuildData(pb);
+            if (pbId <= 0)
+            {
+                throw new InvalidOperationException("AddPrebuildData failed for outpost Mk.I Miner.");
+            }
+
+            return pbId;
+        }
+
         private static BuildPreview[] ProjectBlueprintPreviews(
             RemoteBuildOrder order,
             PlanetData planet,
@@ -269,7 +574,6 @@ namespace AutonomousIcarus.Adapters
             }
             else
             {
-                // Snap yaw to 90-degree increments expected by BlueprintUtils.RefreshBuildPreview.
                 float snappedYaw = Mathf.Repeat(Mathf.Round(fp.AnchorYawDeg / 90f) * 90f, 360f);
                 Vector3[] dots = new[] { anchorPos };
                 int areaCount = Math.Max(1, bp.areas != null ? bp.areas.Length : 1);
@@ -291,7 +595,6 @@ namespace AutonomousIcarus.Adapters
                     autoBuryBase: false,
                     segment);
 
-                // Shift projected building elevations from sea level (realRadius + 0.2f) to actual local ground elevation.
                 if (Mathf.Abs(elevationShift) > 0.001f)
                 {
                     for (int i = 0; i < count; i++)
@@ -313,11 +616,6 @@ namespace AutonomousIcarus.Adapters
             return previews;
         }
 
-        /// <summary>
-        /// Projects a Mk.I mining blueprint in ONE coherent shared frame anchored at the primary Mining Machine (Mk.I),
-        /// accumulating BlueprintArea offsets when a blueprint spans multiple tropic areas and placing every building
-        /// at the anchor's actual local ground elevation (baseElevation + localOffset_z * 1.3333333f).
-        /// </summary>
         private static void ProjectMk1MiningRigidFrame(
             BlueprintData bp,
             BuildPreview[] previews,
@@ -392,10 +690,7 @@ namespace AutonomousIcarus.Adapters
         private static Vector2[] ComputeAreaOriginsInGridUnits(BlueprintData bp)
         {
             int len = bp.areas != null ? bp.areas.Length : 0;
-            if (len == 0)
-            {
-                return Array.Empty<Vector2>();
-            }
+            if (len == 0) return Array.Empty<Vector2>();
 
             var origins = new Vector2[len];
             var resolved = new bool[len];
@@ -403,7 +698,6 @@ namespace AutonomousIcarus.Adapters
             origins[primary] = Vector2.zero;
             resolved[primary] = true;
 
-            // Iteratively resolve child areas relative to their parent area in grid units.
             for (int pass = 0; pass < len; pass++)
             {
                 bool changed = false;
@@ -493,23 +787,11 @@ namespace AutonomousIcarus.Adapters
 
                 prebuildIds[i] = prebuildId;
 
-                // Dependency ordering: buildings/splitters/miners/power -> belts -> inserters
-                if (preview.desc.isInserter)
-                {
-                    inserters.Add(prebuildId);
-                }
-                else if (preview.desc.isBelt)
-                {
-                    belts.Add(prebuildId);
-                }
-                else
-                {
-                    primaryBuildings.Add(prebuildId);
-                }
+                if (preview.desc.isInserter) inserters.Add(prebuildId);
+                else if (preview.desc.isBelt) belts.Add(prebuildId);
+                else primaryBuildings.Add(prebuildId);
             }
 
-            // Wire full object connection graph between negative prebuild IDs BEFORE converting any prebuild to an entity.
-            // Checks BuildPreview links first, falling back to BlueprintBuilding.outputObj/inputObj and temp*ObjIdx.
             var wiredEdges = new HashSet<long>();
             for (int i = 0; i < count; i++)
             {
@@ -566,20 +848,9 @@ namespace AutonomousIcarus.Adapters
             Dictionary<int, int> bpIndexToArrayIdx,
             out int targetIdx)
         {
-            if (previewTarget != null && previewToIndex.TryGetValue(previewTarget, out targetIdx))
-            {
-                return true;
-            }
-
-            if (bpTarget != null && bpBuildingToIndex.TryGetValue(bpTarget, out targetIdx))
-            {
-                return true;
-            }
-
-            if (tempTargetObjIdx >= 0 && bpIndexToArrayIdx.TryGetValue(tempTargetObjIdx, out targetIdx))
-            {
-                return true;
-            }
+            if (previewTarget != null && previewToIndex.TryGetValue(previewTarget, out targetIdx)) return true;
+            if (bpTarget != null && bpBuildingToIndex.TryGetValue(bpTarget, out targetIdx)) return true;
+            if (tempTargetObjIdx >= 0 && bpIndexToArrayIdx.TryGetValue(tempTargetObjIdx, out targetIdx)) return true;
 
             targetIdx = -1;
             return false;
@@ -591,8 +862,6 @@ namespace AutonomousIcarus.Adapters
             BuildPreview preview,
             ref PrebuildData pb)
         {
-            // Mining Machine (Mk.I): bind all in-range veins of the selected ore type into prebuild.parameters[]
-            // so CreateEntityLogicComponents automatically populates MinerComponent.veins[] and entitySignPool!
             if (preview.item.ID == ItemProto.kVeinMinerId && factory.veinPool != null)
             {
                 var matchedVeinIds = new List<int>();
@@ -629,7 +898,6 @@ namespace AutonomousIcarus.Adapters
                 return;
             }
 
-            // Inserters: CreateEntityLogicComponents asserts paramCount > 0 and reads parameters[0] as length (1..4).
             if (preview.desc.isInserter)
             {
                 int len = (preview.parameters != null && preview.paramCount > 0) ? preview.parameters[0] : 1;
@@ -640,8 +908,6 @@ namespace AutonomousIcarus.Adapters
                 return;
             }
 
-            // All other buildings (Assemblers, Smelters, ILS/PLS, Splitters, Belts, Storage, Tanks, Labs, etc.):
-            // Preserve exact blueprint parameter array for BuildingParameters.ApplyPrebuildParametersToEntity.
             if (preview.parameters != null && preview.paramCount > 0)
             {
                 int copyLen = Math.Min(preview.paramCount, preview.parameters.Length);
@@ -658,12 +924,7 @@ namespace AutonomousIcarus.Adapters
             }
 
             VeinGroup vg = factory.veinGroups[fp.TargetVeinGroupIndex];
-            if (vg.isNull)
-            {
-                return 0f;
-            }
-
-            return Vector3.Distance(anchorPos, vg.pos);
+            return vg.isNull ? 0f : Vector3.Distance(anchorPos, vg.pos);
         }
 
         private static void ReleaseConsumedPrebuild(PlanetData planet, PlanetFactory factory, int prebuildId)
@@ -674,7 +935,6 @@ namespace AutonomousIcarus.Adapters
                 return;
             }
 
-            // Data-only cleanup on unloaded planets (never touches factoryModel or PlanetPhysics).
             factory.ClearObjectConn(-prebuildId);
             factory.prebuildPool[prebuildId].SetNull();
             if (factory.prebuildRecycle != null && factory.prebuildRecycleCursor < factory.prebuildRecycle.Length)
@@ -685,15 +945,11 @@ namespace AutonomousIcarus.Adapters
 
         private static void CleanupContext(StampingContext ctx, bool rollbackEntities)
         {
-            if (ctx == null || ctx.Disposed)
-            {
-                return;
-            }
+            if (ctx == null || ctx.Disposed) return;
 
             ctx.Disposed = true;
             try
             {
-                // Release any unconverted prebuilds left in the queue.
                 for (int i = ctx.NextIndex; i < ctx.OrderedPrebuildIds.Count; i++)
                 {
                     int pbId = ctx.OrderedPrebuildIds[i];
@@ -703,7 +959,6 @@ namespace AutonomousIcarus.Adapters
                     }
                 }
 
-                // On failure/cancel rollback, remove already-stamped entities cleanly in reverse order without spawning items.
                 if (rollbackEntities)
                 {
                     for (int i = ctx.StampedEntityIds.Count - 1; i >= 0; i--)

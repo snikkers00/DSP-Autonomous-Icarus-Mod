@@ -28,6 +28,8 @@ namespace AutonomousIcarus.Patches
                 VFInput.mouseWheel = 0f;
                 VFInput.inScrollMouseWheel = 0f;
                 VFInput.SetMouseMoveAxisDirect(Vector2.zero);
+                VFInput.UseMouseLeft();
+                VFInput.UseMouseRight();
             }
 
             if (IsTextInputFocused)

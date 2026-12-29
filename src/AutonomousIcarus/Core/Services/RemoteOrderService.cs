@@ -28,6 +28,7 @@ namespace AutonomousIcarus.Core.Services
         private readonly IAnchorAllocator _anchorAllocator;
         private readonly ITerrainReformAdapter _terrainReform;
         private readonly IBlueprintStamper _stamper;
+        private readonly IDeterministicOutpostPlanner _outpostPlanner;
         private readonly RemoteOrderServiceOptions _options;
         private readonly Action<string> _logInfo;
         private readonly Action<string> _logWarn;
@@ -55,7 +56,8 @@ namespace AutonomousIcarus.Core.Services
             IBlueprintStamper stamper,
             RemoteOrderServiceOptions options = null,
             Action<string> logInfo = null,
-            Action<string> logWarn = null)
+            Action<string> logWarn = null,
+            IDeterministicOutpostPlanner outpostPlanner = null)
         {
             _clock = clock ?? throw new ArgumentNullException(nameof(clock));
             _planets = planets ?? throw new ArgumentNullException(nameof(planets));
@@ -65,6 +67,7 @@ namespace AutonomousIcarus.Core.Services
             _anchorAllocator = anchorAllocator ?? throw new ArgumentNullException(nameof(anchorAllocator));
             _terrainReform = terrainReform ?? throw new ArgumentNullException(nameof(terrainReform));
             _stamper = stamper ?? throw new ArgumentNullException(nameof(stamper));
+            _outpostPlanner = outpostPlanner;
             _options = options ?? new RemoteOrderServiceOptions();
             _logInfo = logInfo ?? (_ => { });
             _logWarn = logWarn ?? (_ => { });
@@ -102,7 +105,7 @@ namespace AutonomousIcarus.Core.Services
                 return Fail("Gas Giants are rejected as build targets in Phase 1.");
             }
 
-            if (request.Kind == OrderKind.Mk1Mining)
+            if (request.Kind == OrderKind.Mk1Mining || request.Kind == OrderKind.DeterministicMiningOutpost)
             {
                 if (request.SelectedVeinType <= 0 || request.SelectedVeinType == OilVeinTypeId)
                 {
@@ -110,9 +113,36 @@ namespace AutonomousIcarus.Core.Services
                 }
             }
 
-            if (!_blueprints.TryCaptureSnapshot(request.TemplateRelativePath, out TemplateSnapshot snapshot, out string snapErr))
+            TemplateSnapshot snapshot;
+            ReservedFootprint preplannedFootprint = null;
+
+            if (request.Kind == OrderKind.DeterministicMiningOutpost)
             {
-                return Fail($"Blueprint snapshot failed: {snapErr}");
+                if (_outpostPlanner == null)
+                {
+                    return Fail("Deterministic Mining Outpost planner is not configured.");
+                }
+
+                OutpostPlanResult planRes = _outpostPlanner.TryPlanMiningOutpost(
+                    request.TargetPlanetId,
+                    request.SelectedVeinType,
+                    request.SelectedBeltItemId,
+                    _activeFootprints);
+
+                if (!planRes.Succeeded || planRes.Snapshot == null || planRes.Footprint == null)
+                {
+                    return Fail($"Outpost planning failed: {planRes.ErrorMessage}");
+                }
+
+                snapshot = planRes.Snapshot;
+                preplannedFootprint = planRes.Footprint;
+            }
+            else
+            {
+                if (!_blueprints.TryCaptureSnapshot(request.TemplateRelativePath, out snapshot, out string snapErr))
+                {
+                    return Fail($"Blueprint snapshot failed: {snapErr}");
+                }
             }
 
             if (snapshot.BuildingCount <= 0)
@@ -148,8 +178,11 @@ namespace AutonomousIcarus.Core.Services
                 Kind = request.Kind,
                 SourceHubPlanetId = request.SourceHubPlanetId,
                 TargetPlanetId = request.TargetPlanetId,
-                SelectedVeinType = request.Kind == OrderKind.Mk1Mining ? request.SelectedVeinType : 0,
-                Snapshot = snapshot
+                SelectedVeinType = (request.Kind == OrderKind.Mk1Mining || request.Kind == OrderKind.DeterministicMiningOutpost)
+                    ? request.SelectedVeinType
+                    : 0,
+                Snapshot = snapshot,
+                ReservedFootprint = preplannedFootprint
             };
 
             _orders.Add(order);
@@ -423,10 +456,55 @@ namespace AutonomousIcarus.Core.Services
                     continue;
                 }
 
-                // Step 1: Resolve placement anchor / unmined Mk.I veinGroup.
-                PlacementResult placement = order.Kind == OrderKind.Mk1Mining
-                    ? _veinSolver.TryFindMk1MiningAnchor(order.TargetPlanetId, order.SelectedVeinType, order.Snapshot, _activeFootprints)
-                    : _anchorAllocator.TryAllocateOpenGridAnchor(order.TargetPlanetId, order.Snapshot, _activeFootprints);
+                // Step 1: Resolve placement anchor / unmined Mk.I veinGroup (or validate pre-planned Deterministic Outpost).
+                PlacementResult placement;
+                if (order.Kind == OrderKind.DeterministicMiningOutpost)
+                {
+                    bool veinConflict = order.ReservedFootprint != null &&
+                        _activeFootprints.Any(fp =>
+                            fp.OrderId != order.OrderId &&
+                            fp.TargetPlanetId == order.TargetPlanetId &&
+                            fp.TargetVeinGroupIndex >= 0 &&
+                            fp.TargetVeinGroupIndex == order.ReservedFootprint.TargetVeinGroupIndex);
+
+                    if (order.ReservedFootprint != null && !veinConflict)
+                    {
+                        placement = new PlacementResult { Succeeded = true, Footprint = order.ReservedFootprint };
+                    }
+                    else if (_outpostPlanner != null)
+                    {
+                        int beltId = order.Snapshot?.BuildingRequirements?
+                            .Select(r => r.ItemId)
+                            .FirstOrDefault(id => id == 2001 || id == 2002 || id == 2003) ?? 2001;
+                        if (beltId == 0) beltId = 2001;
+
+                        OutpostPlanResult replanned = _outpostPlanner.TryPlanMiningOutpost(
+                            order.TargetPlanetId,
+                            order.SelectedVeinType,
+                            beltId,
+                            _activeFootprints);
+
+                        if (replanned.Succeeded && replanned.Snapshot != null && replanned.Footprint != null)
+                        {
+                            order.Snapshot = replanned.Snapshot;
+                            placement = new PlacementResult { Succeeded = true, Footprint = replanned.Footprint };
+                        }
+                        else
+                        {
+                            placement = new PlacementResult { Succeeded = false, ErrorMessage = replanned.ErrorMessage };
+                        }
+                    }
+                    else
+                    {
+                        placement = new PlacementResult { Succeeded = false, ErrorMessage = "Outpost planner missing." };
+                    }
+                }
+                else
+                {
+                    placement = order.Kind == OrderKind.Mk1Mining
+                        ? _veinSolver.TryFindMk1MiningAnchor(order.TargetPlanetId, order.SelectedVeinType, order.Snapshot, _activeFootprints)
+                        : _anchorAllocator.TryAllocateOpenGridAnchor(order.TargetPlanetId, order.Snapshot, _activeFootprints);
+                }
 
                 if (!placement.Succeeded || placement.Footprint == null)
                 {
