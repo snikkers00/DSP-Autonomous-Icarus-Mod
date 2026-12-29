@@ -131,6 +131,24 @@ namespace AutonomousIcarus.Core.Interfaces
         void RollbackStamp(StampSession session);
     }
 
+    public sealed class OutpostPlanResult
+    {
+        public bool Succeeded { get; set; }
+        public string ErrorMessage { get; set; } = string.Empty;
+        public AutoOutpostPlan Plan { get; set; }
+        public TemplateSnapshot Snapshot { get; set; }
+        public ReservedFootprint Footprint { get; set; }
+    }
+
+    public interface IDeterministicOutpostPlanner
+    {
+        OutpostPlanResult TryPlanMiningOutpost(
+            int targetPlanetId,
+            int veinTypeId,
+            int beltItemId,
+            IReadOnlyList<ReservedFootprint> activeFootprints);
+    }
+
     public sealed class EnqueueOrderRequest
     {
         public int SourceHubPlanetId { get; set; }
@@ -138,6 +156,7 @@ namespace AutonomousIcarus.Core.Interfaces
         public string TemplateRelativePath { get; set; } = string.Empty;
         public OrderKind Kind { get; set; } = OrderKind.StandardFactory;
         public int SelectedVeinType { get; set; }
+        public int SelectedBeltItemId { get; set; } = 2001;
     }
 
     public sealed class OrderActionResult

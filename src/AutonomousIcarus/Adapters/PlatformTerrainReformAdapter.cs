@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using AutonomousIcarus.Core.Interfaces;
 using AutonomousIcarus.Core.Models;
-using AutonomousIcarus.Core.Services;
 using UnityEngine;
 
 namespace AutonomousIcarus.Adapters
@@ -11,18 +10,31 @@ namespace AutonomousIcarus.Adapters
     /// Auto-Foundations (item 1131) & Soil Pile (sandCount) estimator/applier grounded in verified
     /// DSP 0.10.35.29659 ComputeFlattenTerrainReform / FlattenTerrainReform / PlatformSystem internals.
     ///
-    /// Critical unloaded-planet safety invariants:
-    /// - Never calls PlanetFactory.FlattenTerrainReform directly when !planet.loaded (would NRE on null planet.physics / gpuiManager).
-    /// - Checks out PlanetRawData via PlanetData.GetUnloadedCopy + RegenerateRawDataImmediately when !planet.loaded,
-    ///   commits modData back to planet.modData, and releases the copy cleanly.
-    /// - Writes PlatformSystem.SetReformType directly (verified pure byte-array write; zero GPU calls).
-    /// - Always leaves mineral veins exposed (never buries veins; raises submerged veins to modified terrain surface).
+    /// Key invariants:
+    /// - Respects EnableTerrainFlattening config toggle for clean A/B testing on natural vs flattened terrain.
+    /// - Keeps raw height modification (modData), visual foundation tiles (PlatformSystem.reformData),
+    ///   and building placement on the EXACT same elevation datum:
+    ///     * Flattening ON, !planet.levelized -> planet.realRadius + 0.2f (DSP's exact modLevel=3 datum).
+    ///     * Flattening ON, planet.levelized  -> snapped levelized plane >= planet.realRadius + 0.2f.
+    ///     * Flattening OFF                   -> natural unmodified surface height (QueryModifiedHeight).
+    /// - Flattens smoothly across the full pad (no steep unwalkable drop beside miners) while keeping
+    ///   veinBuried = false so mineral veins sit flush and exposed right on top of the flattened surface.
+    /// - On loaded planets, updates modData via SetHeightMapModLevel, syncs PlatformSystem.reformDataBuffer,
+    ///   refreshes dirty visual meshes + heightmap, and marks PlanetPhysics colliders dirty + refreshes colliders.
     /// </summary>
     public sealed class PlatformTerrainReformAdapter : ITerrainReformAdapter
     {
         private const int DefaultFoundationReformType = 1; // Standard foundation tile
-        private const float VeinExposureExclusionRadius = 3.2f;
         private const float DefaultFade0 = 3f;
+
+        private readonly Func<bool> _isTerrainFlatteningEnabled;
+
+        public PlatformTerrainReformAdapter(Func<bool> isTerrainFlatteningEnabled = null)
+        {
+            _isTerrainFlatteningEnabled = isTerrainFlatteningEnabled ?? (() => true);
+        }
+
+        public bool IsTerrainFlatteningEnabled => _isTerrainFlatteningEnabled();
 
         public TerrainReformEstimate EstimateReform(
             int targetPlanetId,
@@ -32,6 +44,17 @@ namespace AutonomousIcarus.Adapters
             if (footprint == null)
             {
                 return Invalid("Footprint is null.");
+            }
+
+            if (!_isTerrainFlatteningEnabled())
+            {
+                return new TerrainReformEstimate
+                {
+                    IsValid = true,
+                    RequiredFoundations = 0,
+                    CostSandCount = 0,
+                    GetSandCount = 0
+                };
             }
 
             if (!UnloadedPlanetHelper.TryGetOrCreateTargetFactory(targetPlanetId, out PlanetData planet, out PlanetFactory factory, out string err))
@@ -76,7 +99,7 @@ namespace AutonomousIcarus.Adapters
                     samplePoints,
                     center,
                     radius,
-                    out Dictionary<int, int> levelChanges,
+                    out Dictionary<int, int> _,
                     out int costSand,
                     out int getSand);
 
@@ -109,6 +132,12 @@ namespace AutonomousIcarus.Adapters
             {
                 error = "Footprint is null.";
                 return false;
+            }
+
+            if (!_isTerrainFlatteningEnabled())
+            {
+                error = string.Empty;
+                return true;
             }
 
             if (!UnloadedPlanetHelper.TryGetOrCreateTargetFactory(targetPlanetId, out PlanetData planet, out PlanetFactory factory, out error))
@@ -154,7 +183,7 @@ namespace AutonomousIcarus.Adapters
                     out _,
                     out _);
 
-                // 1. Apply PlatformSystem foundation tiles (verified pure byte write; safe on unloaded planets).
+                // 1. Write PlatformSystem foundation tiles (pure byte-array write; safe on unloaded planets).
                 PlatformSystem platform = factory.platformSystem;
                 platform.EnsureReformData();
                 for (int i = 0; i < unreformedTileIndices.Count; i++)
@@ -169,10 +198,9 @@ namespace AutonomousIcarus.Adapters
                     }
                 }
 
-                // 2. Apply terrain heightfield flattening matching DSP 0.10.35.29659 FlattenTerrainReform math
-                // relative to the anchor's actual local ground elevation (prevents deep trenches on highland/snowy planets).
+                // 2. Apply terrain heightfield modification levels consistently with DSP's modData datum.
                 ushort[] heightData = rawData.heightData;
-                short baseHeight = (short)Mathf.RoundToInt(center.magnitude * 100f);
+                short baseHeight = (short)Mathf.RoundToInt((planet.realRadius + 0.2f) * 100f);
                 bool levelized = planet.levelized;
                 int targetPlane = Mathf.RoundToInt((center.magnitude - 0.2f - planet.realRadius) / 1.3333333f);
                 int minLevelizedHeight = targetPlane * 133 + baseHeight - 60;
@@ -194,7 +222,7 @@ namespace AutonomousIcarus.Adapters
 
                     if (planet.loaded && tempCopy == null)
                     {
-                        planet.AddHeightMapModLevel(kv.Key, kv.Value);
+                        planet.SetHeightMapModLevel(kv.Key, kv.Value);
                     }
                     else
                     {
@@ -204,12 +232,17 @@ namespace AutonomousIcarus.Adapters
 
                 shouldCommitModData = tempCopy != null;
 
-                // 3. Exposed veins guarantee (veinBuried = false): never bury veins; raise any submerged veins to surface.
+                // 3. Exposed veins guarantee (veinBuried = false): never bury veins; place unburied veins flush on the new surface.
                 EnsureNearbyVeinsRemainExposed(planet, factory, rawData, center, radius + DefaultFade0 + 9f);
 
-                // 4. Refresh meshes ONLY if the planet is currently loaded in Unity.
+                // 4. Refresh GPU reform buffer, visual meshes, heightmap, and PlanetPhysics colliders on loaded planets.
                 if (planet.loaded && tempCopy == null)
                 {
+                    if (platform.reformDataBuffer != null && platform.reformData != null)
+                    {
+                        platform.reformDataBuffer.SetData(platform.reformData);
+                    }
+
                     bool dirty = planet.UpdateDirtyMeshes();
                     if (GameMain.isRunning && dirty)
                     {
@@ -219,6 +252,12 @@ namespace AutonomousIcarus.Adapters
                     if (dirty)
                     {
                         PlanetAlgorithm.CalcLandPercent(planet);
+                    }
+
+                    if (planet.physics != null)
+                    {
+                        planet.physics.SetPlanetPhysicsColliderDirty();
+                        planet.physics.RefreshColliders();
                     }
                 }
 
@@ -237,17 +276,35 @@ namespace AutonomousIcarus.Adapters
             }
         }
 
-        public static float GetLocalBaseElevation(PlanetData planet, PlanetRawData rawData, Vector3 anchorDir)
+        /// <summary>
+        /// Resolves the exact build surface radius that matches terrain height after (or without) flattening:
+        /// - Flattening ON &amp; !levelized: planet.realRadius + 0.2f (DSP's exact modLevel=3 flattened datum).
+        /// - Flattening ON &amp; levelized: snapped levelized plane >= planet.realRadius + 0.2f.
+        /// - Flattening OFF: actual local modified ground height from rawData.QueryModifiedHeight.
+        /// </summary>
+        public static float ResolveBuildElevation(PlanetData planet, PlanetRawData rawData, Vector3 anchorDir, bool flatteningEnabled)
         {
             float seaLevel = planet.realRadius + 0.2f;
-            if (rawData == null)
+            Vector3 dir = anchorDir.sqrMagnitude > 1e-6f ? anchorDir.normalized : Vector3.right;
+
+            if (!flatteningEnabled)
+            {
+                if (rawData == null)
+                {
+                    return seaLevel;
+                }
+
+                return Mathf.Max(seaLevel, rawData.QueryModifiedHeight(dir * planet.realRadius));
+            }
+
+            if (!planet.levelized || rawData == null)
             {
                 return seaLevel;
             }
 
-            Vector3 dir = anchorDir.sqrMagnitude > 1e-6f ? anchorDir.normalized : Vector3.right;
             float localHeight = rawData.QueryHeight(dir * planet.realRadius);
-            return Mathf.Max(seaLevel, localHeight);
+            int plane = Mathf.Max(0, Mathf.RoundToInt((localHeight - seaLevel) / 1.3333333f));
+            return seaLevel + plane * 1.3333333f;
         }
 
         private static void CollectFootprintReformTargets(
@@ -266,15 +323,15 @@ namespace AutonomousIcarus.Adapters
 
             Vector3 rawAnchor = new Vector3(footprint.AnchorX, footprint.AnchorY, footprint.AnchorZ);
             Vector3 anchorDir = rawAnchor.sqrMagnitude > 1f ? rawAnchor.normalized : Vector3.right;
-            float surfaceRadius = GetLocalBaseElevation(planet, rawData, anchorDir);
+            float surfaceRadius = ResolveBuildElevation(planet, rawData, anchorDir, flatteningEnabled: true);
             center = anchorDir * surfaceRadius;
 
             int widthGrids = Math.Max(4, snapshot?.AreaWidth ?? 8);
             int heightGrids = Math.Max(4, snapshot?.AreaHeight ?? 8);
 
-            // 1 DSP building grid ~ 1.25m; 1 Foundation reform cell ~ 3.2m (step every 2.5m to cover all tiles).
-            float halfW = widthGrids * 0.65f + 1.5f;
-            float halfH = heightGrids * 0.65f + 1.5f;
+            // 1 DSP building grid ~ 1.25m; step every 2.5m to cover every reform tile cleanly without gaps.
+            float halfW = widthGrids * 0.65f + 2.0f;
+            float halfH = heightGrids * 0.65f + 2.0f;
             radius = Mathf.Sqrt(halfW * halfW + halfH * halfH);
 
             Quaternion frame = Maths.SphericalRotation(center, footprint.AnchorYawDeg);
@@ -292,12 +349,8 @@ namespace AutonomousIcarus.Adapters
                 {
                     Vector3 p = (center + right * x + forward * z).normalized * surfaceRadius;
 
-                    // Exposed veins rule: skip foundation placement directly over mineral veins.
-                    if (IsOverExposedVein(factory, p, VeinExposureExclusionRadius))
-                    {
-                        continue;
-                    }
-
+                    // Flatten continuously across the entire pad (matches vanilla FlattenTerrainReform with veinBuried=false)
+                    // so there is never a steep unwalkable drop beside miners; veins stay exposed on the flattened surface.
                     samplePoints.Add(p);
 
                     int reformIdx = platform.GetReformIndexForPosition(p);
@@ -317,8 +370,7 @@ namespace AutonomousIcarus.Adapters
         }
 
         /// <summary>
-        /// Exact port of DSP 0.10.35.29659 PlanetFactory.ComputeFlattenTerrainReform operating on a supplied PlanetRawData
-        /// (works identically on both loaded planets and unloaded PlanetData copies without mutating factory.tmp_levelChanges).
+        /// Exact port of DSP 0.10.35.29659 PlanetFactory.ComputeFlattenTerrainReform operating on a supplied PlanetRawData.
         /// </summary>
         private static void ComputeHeightfieldChanges(
             PlanetData planet,
@@ -440,25 +492,6 @@ namespace AutonomousIcarus.Adapters
             }
         }
 
-        private static bool IsOverExposedVein(PlanetFactory factory, Vector3 pos, float exclusionRadius)
-        {
-            if (factory.veinPool == null) return false;
-            float sqr = exclusionRadius * exclusionRadius;
-
-            for (int v = 1; v < factory.veinCursor && v < factory.veinPool.Length; v++)
-            {
-                VeinData vd = factory.veinPool[v];
-                if (vd.id != v || vd.amount <= 0) continue;
-
-                if ((vd.pos - pos).sqrMagnitude <= sqr)
-                {
-                    return true;
-                }
-            }
-
-            return false;
-        }
-
         private static void EnsureNearbyVeinsRemainExposed(
             PlanetData planet,
             PlanetFactory factory,
@@ -486,7 +519,26 @@ namespace AutonomousIcarus.Adapters
                 float newHeight = rawData.QueryModifiedHeight(vd.pos) - 0.13f;
                 if (Mathf.Abs(newHeight - mag) > 0.05f)
                 {
-                    factory.veinPool[v].pos = vd.pos.normalized * newHeight;
+                    Vector3 newPos = vd.pos.normalized * newHeight;
+                    factory.veinPool[v].pos = newPos;
+
+                    // Keep loaded-planet vein collider & visual model synced if stamped on the active planet.
+                    if (planet.loaded && planet.physics != null && vd.colliderId > 0)
+                    {
+                        int chunkIdx = vd.colliderId >> 20;
+                        int poolIdx = vd.colliderId & 0xFFFFF;
+                        if (chunkIdx >= 0 && chunkIdx < planet.physics.colChunks.Length &&
+                            planet.physics.colChunks[chunkIdx] != null &&
+                            poolIdx >= 0 && poolIdx < planet.physics.colChunks[chunkIdx].colliderPool.Length)
+                        {
+                            planet.physics.colChunks[chunkIdx].colliderPool[poolIdx].pos = newPos.normalized * (newHeight + 0.4f);
+                        }
+
+                        if (GameMain.gpuiManager != null && vd.modelId > 0)
+                        {
+                            GameMain.gpuiManager.AlterModel(vd.modelIndex, vd.modelId, v, newPos, setBuffer: true);
+                        }
+                    }
                 }
             }
         }

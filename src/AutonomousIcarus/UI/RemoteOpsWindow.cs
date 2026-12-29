@@ -30,6 +30,13 @@ namespace AutonomousIcarus.UI
             ((int)EVeinType.Mag, "Unipolar Magnet")
         };
 
+        private static readonly (int ItemId, string Label)[] BeltTierOptions =
+        {
+            (2001, "Conveyor Belt Mk.I"),
+            (2002, "Conveyor Belt Mk.II"),
+            (2003, "Conveyor Belt Mk.III")
+        };
+
         private readonly ImguiWindowState _state = new ImguiWindowState();
         private readonly IRemoteOrderService _orderService;
         private readonly IBlueprintRepository _blueprints;
@@ -39,12 +46,16 @@ namespace AutonomousIcarus.UI
         private readonly IVeinPlacementSolver _veinSolver;
         private readonly IAnchorAllocator _anchorAllocator;
         private readonly ITerrainReformAdapter _terrainReform;
+        private readonly IDeterministicOutpostPlanner _outpostPlanner;
 
         private TemplateScanResult _lastScan = new TemplateScanResult();
         private bool _hasScannedOnce;
         private string _sitePreviewSummary = string.Empty;
+        private OutpostPlanResult _lastOutpostPreview;
+        private TerrainReformEstimate _lastOutpostReformPreview;
 
         public bool IsOpen => _state.IsOpen;
+        public Rect CurrentWindowRect => ClampToScreen(_state.WindowRect);
 
         public RemoteOpsWindow(
             IRemoteOrderService orderService,
@@ -54,7 +65,8 @@ namespace AutonomousIcarus.UI
             IGameClockAdapter clock,
             IVeinPlacementSolver veinSolver,
             IAnchorAllocator anchorAllocator,
-            ITerrainReformAdapter terrainReform)
+            ITerrainReformAdapter terrainReform,
+            IDeterministicOutpostPlanner outpostPlanner)
         {
             _orderService = orderService;
             _blueprints = blueprints;
@@ -64,6 +76,7 @@ namespace AutonomousIcarus.UI
             _veinSolver = veinSolver;
             _anchorAllocator = anchorAllocator;
             _terrainReform = terrainReform;
+            _outpostPlanner = outpostPlanner;
         }
 
         public void Toggle()
@@ -93,6 +106,8 @@ namespace AutonomousIcarus.UI
             _hasScannedOnce = false;
             _lastScan = new TemplateScanResult();
             _sitePreviewSummary = string.Empty;
+            _lastOutpostPreview = null;
+            _lastOutpostReformPreview = null;
             ImguiInputBlockPatch.Reset();
         }
 
@@ -108,6 +123,35 @@ namespace AutonomousIcarus.UI
             }
         }
 
+        /// <summary>
+        /// Called from Plugin.Update() BEFORE VFInput/camera/build tools poll input each frame.
+        /// Computes hover and drag flags from Input.mousePosition so clicks/drags never leak through.
+        /// </summary>
+        public void UpdateInputGuard()
+        {
+            if (!_state.IsOpen || GameMain.data == null || !GameMain.isRunning)
+            {
+                ImguiInputBlockPatch.Reset();
+                return;
+            }
+
+            _state.WindowRect = ClampToScreen(_state.WindowRect);
+            Vector2 mouseGuiPos = new Vector2(Input.mousePosition.x, Screen.height - Input.mousePosition.y);
+            bool pointerInside = _state.WindowRect.Contains(mouseGuiPos);
+            Rect titleBarRect = new Rect(_state.WindowRect.x, _state.WindowRect.y, _state.WindowRect.width, 26f);
+
+            if (!Input.GetMouseButton(0))
+            {
+                ImguiInputBlockPatch.IsDraggingWindow = false;
+            }
+            else if (Input.GetMouseButtonDown(0) && titleBarRect.Contains(mouseGuiPos))
+            {
+                ImguiInputBlockPatch.IsDraggingWindow = true;
+            }
+
+            ImguiInputBlockPatch.IsPointerOverWindow = pointerInside;
+        }
+
         public void DrawOnGui()
         {
             if (!_state.IsOpen || GameMain.data == null || !GameMain.isRunning)
@@ -116,25 +160,14 @@ namespace AutonomousIcarus.UI
                 return;
             }
 
-            Vector2 mouseGuiPos = new Vector2(Input.mousePosition.x, Screen.height - Input.mousePosition.y);
-            Rect titleBarRect = new Rect(_state.WindowRect.x, _state.WindowRect.y, _state.WindowRect.width, 24f);
-            if (!Input.GetMouseButton(0))
-            {
-                ImguiInputBlockPatch.IsDraggingWindow = false;
-            }
-            else if (Event.current != null && Event.current.type == EventType.MouseDown && Event.current.button == 0 && titleBarRect.Contains(mouseGuiPos))
-            {
-                ImguiInputBlockPatch.IsDraggingWindow = true;
-            }
-
             Rect clamped = ClampToScreen(_state.WindowRect);
             _state.WindowRect = ClampToScreen(GUI.Window(WindowId, clamped, DrawWindowContents, "Autonomous Icarus — Phase 1 Remote Ops"));
 
+            Vector2 mouseGuiPos = new Vector2(Input.mousePosition.x, Screen.height - Input.mousePosition.y);
             bool pointerInside = _state.WindowRect.Contains(mouseGuiPos);
             ImguiInputBlockPatch.IsPointerOverWindow = pointerInside;
             ImguiInputBlockPatch.IsTextInputFocused = string.Equals(GUI.GetNameOfFocusedControl(), FilterControlName, StringComparison.Ordinal);
 
-            // Prevent mouse clicks, drags, and wheel scrolls over the IMGUI window from falling through to DSP world / camera.
             if ((pointerInside || ImguiInputBlockPatch.IsDraggingWindow) && Event.current != null)
             {
                 EventType evType = Event.current.type;
@@ -147,7 +180,6 @@ namespace AutonomousIcarus.UI
 
         private void DrawWindowContents(int id)
         {
-            // Top bar: tabs + close button
             GUILayout.BeginHorizontal();
             if (GUILayout.Toggle(_state.ActiveTab == RemoteOpsTab.Dispatch, "Dispatch", GUI.skin.button, GUILayout.Height(26)))
                 _state.ActiveTab = RemoteOpsTab.Dispatch;
@@ -218,7 +250,7 @@ namespace AutonomousIcarus.UI
 
             if (_state.ShowHubPicker)
             {
-                _state.HubScroll = GUILayout.BeginScrollView(_state.HubScroll, GUILayout.Height(100));
+                _state.HubScroll = GUILayout.BeginScrollView(_state.HubScroll, GUILayout.Height(95));
                 foreach (PlanetSummary p in nonGasPlanets.Where(x => x.IlsStationCount > 0))
                 {
                     if (GUILayout.Button($"{p.DisplayName} — {p.IlsStationCount} ILS"))
@@ -248,13 +280,15 @@ namespace AutonomousIcarus.UI
 
             if (_state.ShowTargetPicker)
             {
-                _state.TargetScroll = GUILayout.BeginScrollView(_state.TargetScroll, GUILayout.Height(110));
+                _state.TargetScroll = GUILayout.BeginScrollView(_state.TargetScroll, GUILayout.Height(105));
                 foreach (PlanetSummary p in nonGasPlanets)
                 {
                     if (GUILayout.Button(p.DisplayName))
                     {
                         _state.SelectedTargetPlanetId = p.PlanetId;
                         _state.ShowTargetPicker = false;
+                        _lastOutpostPreview = null;
+                        _sitePreviewSummary = string.Empty;
                     }
                 }
                 GUILayout.EndScrollView();
@@ -262,7 +296,141 @@ namespace AutonomousIcarus.UI
 
             GUILayout.Space(6);
 
-            // Blueprint templates header + filter + rescan
+            // Dispatch Mode Switcher: Deterministic Auto-Mine Outpost vs Blueprint Mode
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Toggle(_state.UseDeterministicOutpostMode, "Auto-Mine Outpost (Deterministic)", GUI.skin.button, GUILayout.Height(24)))
+            {
+                _state.UseDeterministicOutpostMode = true;
+            }
+            if (GUILayout.Toggle(!_state.UseDeterministicOutpostMode, "Blueprint Mode (IcarusTemplates)", GUI.skin.button, GUILayout.Height(24)))
+            {
+                _state.UseDeterministicOutpostMode = false;
+            }
+            GUILayout.EndHorizontal();
+
+            GUILayout.Space(6);
+
+            if (_state.UseDeterministicOutpostMode)
+            {
+                DrawDeterministicOutpostSection();
+            }
+            else
+            {
+                DrawBlueprintSection();
+            }
+        }
+
+        private void DrawDeterministicOutpostSection()
+        {
+            GUILayout.Label($"Deterministic Outpost: 1x Mk.I Miner + 1x ILS + Straight Belt + Auto Wind Grid | Soil Pile: {_clock.PlayerSandCount:N0}");
+
+            // Ore selector
+            GUILayout.BeginHorizontal();
+            GUILayout.Label("Target Ore:", GUILayout.Width(95));
+            if (GUILayout.Button("<", GUILayout.Width(28)))
+            {
+                _state.SelectedVeinTypeIndex = (_state.SelectedVeinTypeIndex - 1 + SolidOreOptions.Length) % SolidOreOptions.Length;
+                _lastOutpostPreview = null;
+            }
+            GUILayout.Label(SolidOreOptions[_state.SelectedVeinTypeIndex].Label, GUI.skin.box);
+            if (GUILayout.Button(">", GUILayout.Width(28)))
+            {
+                _state.SelectedVeinTypeIndex = (_state.SelectedVeinTypeIndex + 1) % SolidOreOptions.Length;
+                _lastOutpostPreview = null;
+            }
+            GUILayout.EndHorizontal();
+
+            // Belt tier selector
+            GUILayout.BeginHorizontal();
+            GUILayout.Label("Belt Tier:", GUILayout.Width(95));
+            if (GUILayout.Button("<", GUILayout.Width(28)))
+            {
+                _state.SelectedBeltTierIndex = (_state.SelectedBeltTierIndex - 1 + BeltTierOptions.Length) % BeltTierOptions.Length;
+                _lastOutpostPreview = null;
+            }
+            GUILayout.Label(BeltTierOptions[_state.SelectedBeltTierIndex].Label, GUI.skin.box);
+            if (GUILayout.Button(">", GUILayout.Width(28)))
+            {
+                _state.SelectedBeltTierIndex = (_state.SelectedBeltTierIndex + 1) % BeltTierOptions.Length;
+                _lastOutpostPreview = null;
+            }
+            GUILayout.EndHorizontal();
+
+            GUILayout.Space(4);
+
+            if (_lastOutpostPreview != null && _lastOutpostPreview.Succeeded && _lastOutpostPreview.Plan != null)
+            {
+                AutoOutpostPlan p = _lastOutpostPreview.Plan;
+                GUILayout.Label($"Plan: VeinGroup #{p.VeinGroupIndex} ({p.CoveredVeinCount} veins) | Planet Wind: {p.PlanetWindStrength * 100f:F0}% | ILS Charge: {(p.IlsChargingEnergyPerTick * 60.0 / 1_000_000.0):F1} MW");
+
+                IReadOnlyDictionary<int, int> hubStock = _orderService.SelectedSourceHubPlanetId > 0
+                    ? _materials.GetAvailableIlsItems(_orderService.SelectedSourceHubPlanetId)
+                    : new Dictionary<int, int>();
+
+                GUILayout.Label("Required Items (Hub ILS Stock):");
+                foreach (MaterialRequirement req in _lastOutpostPreview.Snapshot.BuildingRequirements)
+                {
+                    int have = hubStock.TryGetValue(req.ItemId, out int c) ? c : 0;
+                    string itemName = _clock.GetItemDisplayName(req.ItemId);
+                    GUILayout.Label($"  - {itemName}: {have}/{req.Count}");
+                }
+
+                if (_lastOutpostReformPreview != null && _lastOutpostReformPreview.IsValid)
+                {
+                    int foundations = _lastOutpostReformPreview.RequiredFoundations;
+                    if (foundations > 0)
+                    {
+                        int haveF = hubStock.TryGetValue(1131, out int fc) ? fc : 0;
+                        GUILayout.Label($"  - {_clock.GetItemDisplayName(1131)}: {haveF}/{foundations}");
+                    }
+
+                    string sandSign = _lastOutpostReformPreview.NetSandDelta > 0
+                        ? $"-{_lastOutpostReformPreview.NetSandDelta:N0} spend"
+                        : $"+{Math.Abs(_lastOutpostReformPreview.NetSandDelta):N0} gain";
+                    string deficitTag = (_clock.PlayerSandCount - _lastOutpostReformPreview.NetSandDelta) < 0 ? " [INSUFFICIENT SOIL]" : string.Empty;
+                    GUILayout.Label($"Terrain: Foundations={foundations} | Net Soil={sandSign}{deficitTag} (veins exposed)");
+                }
+            }
+            else if (!string.IsNullOrEmpty(_sitePreviewSummary))
+            {
+                GUILayout.Label($"Outpost Preview: {_sitePreviewSummary}");
+            }
+
+            GUILayout.FlexibleSpace();
+
+            GUILayout.BeginHorizontal();
+            GUI.enabled = _state.SelectedTargetPlanetId > 0;
+            if (GUILayout.Button("Preview Outpost / Stock", GUILayout.Height(30), GUILayout.Width(185)))
+            {
+                ComputeOutpostPreview();
+            }
+
+            GUI.enabled = _orderService.SelectedSourceHubPlanetId > 0 && _state.SelectedTargetPlanetId > 0;
+            if (GUILayout.Button("Queue Auto-Mine Outpost", GUILayout.Height(30)))
+            {
+                var req = new EnqueueOrderRequest
+                {
+                    SourceHubPlanetId = _orderService.SelectedSourceHubPlanetId,
+                    TargetPlanetId = _state.SelectedTargetPlanetId,
+                    Kind = OrderKind.DeterministicMiningOutpost,
+                    SelectedVeinType = SolidOreOptions[_state.SelectedVeinTypeIndex].VeinTypeId,
+                    SelectedBeltItemId = BeltTierOptions[_state.SelectedBeltTierIndex].ItemId
+                };
+
+                OrderActionResult res = _orderService.EnqueueOrder(req);
+                _state.StatusBanner = res.Message;
+                if (res.Succeeded)
+                {
+                    _lastOutpostPreview = null;
+                    _state.ActiveTab = RemoteOpsTab.Orders;
+                }
+            }
+            GUI.enabled = true;
+            GUILayout.EndHorizontal();
+        }
+
+        private void DrawBlueprintSection()
+        {
             GUILayout.BeginHorizontal();
             GUILayout.Label($"IcarusTemplates ({_lastScan.Templates.Count}):", GUILayout.Width(145));
             GUI.SetNextControlName(FilterControlName);
@@ -274,7 +442,7 @@ namespace AutonomousIcarus.UI
             }
             GUILayout.EndHorizontal();
 
-            _state.TemplateScroll = GUILayout.BeginScrollView(_state.TemplateScroll, GUILayout.Height(135));
+            _state.TemplateScroll = GUILayout.BeginScrollView(_state.TemplateScroll, GUILayout.Height(115));
             string filter = (_state.TemplateFilterText ?? string.Empty).Trim();
             foreach (TemplateDescriptor tmpl in _lastScan.Templates)
             {
@@ -301,7 +469,6 @@ namespace AutonomousIcarus.UI
             }
             GUILayout.EndScrollView();
 
-            // Order mode & Ore selector for Mk.I Mining
             TemplateDescriptor selectedTemplate = _lastScan.Templates.FirstOrDefault(
                 t => string.Equals(t.RelativePath, _state.SelectedTemplateRelativePath, StringComparison.Ordinal));
 
@@ -309,7 +476,7 @@ namespace AutonomousIcarus.UI
             {
                 GUILayout.Space(4);
                 GUILayout.BeginHorizontal();
-                _state.UseMk1MiningMode = GUILayout.Toggle(_state.UseMk1MiningMode, "Mk.I Vein-Snapped Mining Order");
+                _state.UseMk1MiningMode = GUILayout.Toggle(_state.UseMk1MiningMode, "Mk.I Vein-Snapped Blueprint");
                 GUILayout.FlexibleSpace();
                 GUILayout.Label($"Footprint: {selectedTemplate.AreaWidth}x{selectedTemplate.AreaHeight} | Soil Pile: {_clock.PlayerSandCount:N0}");
                 GUILayout.EndHorizontal();
@@ -330,7 +497,6 @@ namespace AutonomousIcarus.UI
                     GUILayout.EndHorizontal();
                 }
 
-                // Material summary vs Hub ILS stock
                 IReadOnlyDictionary<int, int> hubStock = _orderService.SelectedSourceHubPlanetId > 0
                     ? _materials.GetAvailableIlsItems(_orderService.SelectedSourceHubPlanetId)
                     : new Dictionary<int, int>();
@@ -365,7 +531,7 @@ namespace AutonomousIcarus.UI
             }
 
             GUI.enabled = selectedTemplate != null && _orderService.SelectedSourceHubPlanetId > 0 && _state.SelectedTargetPlanetId > 0;
-            if (GUILayout.Button("Queue Remote Order", GUILayout.Height(30)))
+            if (GUILayout.Button("Queue Blueprint Order", GUILayout.Height(30)))
             {
                 var req = new EnqueueOrderRequest
                 {
@@ -385,6 +551,28 @@ namespace AutonomousIcarus.UI
             }
             GUI.enabled = true;
             GUILayout.EndHorizontal();
+        }
+
+        private void ComputeOutpostPreview()
+        {
+            _lastOutpostPreview = _outpostPlanner.TryPlanMiningOutpost(
+                _state.SelectedTargetPlanetId,
+                SolidOreOptions[_state.SelectedVeinTypeIndex].VeinTypeId,
+                BeltTierOptions[_state.SelectedBeltTierIndex].ItemId,
+                _orderService.ActiveFootprints);
+
+            if (!_lastOutpostPreview.Succeeded || _lastOutpostPreview.Footprint == null || _lastOutpostPreview.Snapshot == null)
+            {
+                _lastOutpostReformPreview = null;
+                _sitePreviewSummary = _lastOutpostPreview.ErrorMessage;
+                return;
+            }
+
+            _lastOutpostReformPreview = _terrainReform.EstimateReform(
+                _state.SelectedTargetPlanetId,
+                _lastOutpostPreview.Footprint,
+                _lastOutpostPreview.Snapshot);
+            _sitePreviewSummary = string.Empty;
         }
 
         private void ComputeSitePreview(TemplateDescriptor tmpl)
@@ -499,7 +687,7 @@ namespace AutonomousIcarus.UI
             {
                 GUILayout.BeginHorizontal(GUI.skin.box);
                 string itemName = _clock.GetItemDisplayName(entry.ItemId);
-                GUILayout.Label($"{itemName} (#{entry.ItemId}) x {entry.Count}");
+                GUILayout.Label($"{itemName} (ID: {entry.ItemId}) x {entry.Count}");
                 GUILayout.FlexibleSpace();
 
                 if (GUILayout.Button("To Icarus", GUILayout.Width(90)))

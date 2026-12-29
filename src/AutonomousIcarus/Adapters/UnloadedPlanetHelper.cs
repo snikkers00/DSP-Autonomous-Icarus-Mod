@@ -80,7 +80,11 @@ namespace AutonomousIcarus.Adapters
             // Preserve any existing persisted terrain modifications on this unloaded planet.
             if (planet.modData != null && unloadedCopy.data != null)
             {
-                unloadedCopy.data.InitModData(planet.modData);
+                byte[] copyMod = unloadedCopy.data.InitModData(planet.modData);
+                if (copyMod != null && copyMod != planet.modData && copyMod.Length == planet.modData.Length)
+                {
+                    Buffer.BlockCopy(planet.modData, 0, copyMod, 0, planet.modData.Length);
+                }
             }
 
             return unloadedCopy.data;

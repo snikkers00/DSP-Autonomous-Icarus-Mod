@@ -29,6 +29,7 @@ namespace AutonomousIcarus
         private ModConfig _config;
         private IRemoteOrderService _orderService;
         private RemoteOpsWindow _window;
+        private ImguiRaycastBlocker _raycastBlocker;
 
         private void Awake()
         {
@@ -40,8 +41,14 @@ namespace AutonomousIcarus
             var materials = new IlsMaterialSourceAdapter();
             var veinSolver = new Mk1VeinPlacementSolver();
             var anchorAllocator = new OpenGridAnchorAllocator();
-            var terrainReform = new PlatformTerrainReformAdapter();
-            var stamper = new UnloadedFactoryBlueprintStamper(msg => Logger.LogInfo(msg));
+            var terrainReform = new PlatformTerrainReformAdapter(() => _config.EnableTerrainFlattening.Value);
+            var outpostPlanner = new DeterministicMiningOutpostPlanner(
+                () => _config.OutpostIlsChargingPowerMW.Value,
+                () => _config.EnableTerrainFlattening.Value);
+            var stamper = new UnloadedFactoryBlueprintStamper(
+                msg => Logger.LogInfo(msg),
+                () => _config.EnableTerrainFlattening.Value);
+
             blueprints.ScanTemplates();
 
             var options = new RemoteOrderServiceOptions
@@ -64,13 +71,29 @@ namespace AutonomousIcarus
                 stamper,
                 options,
                 msg => Logger.LogInfo(msg),
-                msg => Logger.LogWarning(msg));
+                msg => Logger.LogWarning(msg),
+                outpostPlanner);
 
-            _window = new RemoteOpsWindow(_orderService, blueprints, planets, materials, clock, veinSolver, anchorAllocator, terrainReform);
+            _window = new RemoteOpsWindow(
+                _orderService,
+                blueprints,
+                planets,
+                materials,
+                clock,
+                veinSolver,
+                anchorAllocator,
+                terrainReform,
+                outpostPlanner);
+
+            _raycastBlocker = new ImguiRaycastBlocker();
 
             GameLifecyclePatches.OnSimulationTick = tick => _orderService.Tick(tick);
             GameLifecyclePatches.OnBeforeSaveGame = () => _orderService.FlushActiveStampsForSave();
-            GameLifecyclePatches.OnGameEnded = () => _window.ResetForSceneChange();
+            GameLifecyclePatches.OnGameEnded = () =>
+            {
+                _window.ResetForSceneChange();
+                _raycastBlocker.Hide();
+            };
 
             _harmony = new Harmony(PluginGuid);
             _harmony.PatchAll(typeof(GameLifecyclePatches));
@@ -85,6 +108,7 @@ namespace AutonomousIcarus
         {
             if (GameMain.data == null || !GameMain.isRunning)
             {
+                ImguiInputBlockPatch.Reset();
                 return;
             }
 
@@ -92,6 +116,14 @@ namespace AutonomousIcarus
             {
                 _window.Toggle();
             }
+
+            _window.UpdateInputGuard();
+        }
+
+        private void LateUpdate()
+        {
+            bool visible = _window != null && _window.IsOpen && GameMain.data != null && GameMain.isRunning;
+            _raycastBlocker?.Sync(visible, visible ? _window.CurrentWindowRect : default);
         }
 
         private void OnGUI()
@@ -105,6 +137,7 @@ namespace AutonomousIcarus
             GameLifecyclePatches.OnBeforeSaveGame = null;
             GameLifecyclePatches.OnGameEnded = null;
             ImguiInputBlockPatch.Reset();
+            _raycastBlocker?.Destroy();
             _harmony?.UnpatchSelf();
         }
 
@@ -141,6 +174,7 @@ namespace AutonomousIcarus
         {
             _orderService?.ResetState();
             _window?.ResetForSceneChange();
+            _raycastBlocker?.Hide();
         }
 
         private void LogDspBuildCompatibility()
@@ -157,7 +191,6 @@ namespace AutonomousIcarus
             }
             catch
             {
-                // Ignore if GameConfig has not been initialized yet at Awake time.
             }
         }
     }
